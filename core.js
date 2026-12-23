@@ -1,0 +1,140 @@
+// Pure logic: geometry, live delay estimation, retiming, progress. No DOM here.
+const R = 6371000, rad = Math.PI / 180;
+export function dist(a, b) {
+  const x = (b[1] - a[1]) * rad * Math.cos((a[0] + b[0]) / 2 * rad), y = (b[0] - a[0]) * rad;
+  return Math.hypot(x, y) * R;
+}
+export function decode(str, precision = 6) {
+  const f = 10 ** precision, out = []; let i = 0, lat = 0, lon = 0;
+  const next = () => { let r = 0, m = 1, b; do { b = str.charCodeAt(i++) - 63; r += (b & 31) * m; m *= 32; } while (b >= 32); return r % 2 ? -(r + 1) / 2 : r / 2; };
+  while (i < str.length) { lat += next(); lon += next(); out.push([lat / f, lon / f]); }
+  return out;
+}
+export function cumulative(line) { const c = [0]; for (let i = 1; i < line.length; i++) c.push(c[i - 1] + dist(line[i - 1], line[i])); return c; }
+// Nearest point on a line: how far along (m), how far off it (m). `min` skips the part already passed.
+export function project(p, line, cum, min = 0) {
+  let best = { along: 0, off: Infinity };
+  if (line.length === 1) return { along: 0, off: dist(p, line[0]) };
+  const k = Math.cos(p[0] * rad);
+  for (let i = 1; i < line.length; i++) {
+    if (cum[i] < min) continue;
+    const a = line[i - 1], b = line[i];
+    const dx = (b[1] - a[1]) * k, dy = b[0] - a[0], l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((p[1] - a[1]) * k * dx + (p[0] - a[0]) * dy) / l)) : 0;
+    const off = dist(p, [a[0] + dy * t, a[1] + (b[1] - a[1]) * t]);
+    if (off < best.off - 0.01) best = { along: cum[i - 1] + (cum[i] - cum[i - 1]) * t, off };
+  }
+  return best;
+}
+export const T = s => s ? Date.parse(s) : NaN;
+export const isRide = l => !['WALK', 'BIKE', 'CAR', 'FOOT'].includes(l.mode);
+const RAIL = ['RAIL', 'HIGHSPEED_RAIL', 'LONG_DISTANCE', 'NIGHT_RAIL', 'REGIONAL_FAST_RAIL', 'REGIONAL_RAIL', 'SUBURBAN'];
+export const kind = l => !isRide(l) ? 'walk' : RAIL.includes(l.mode) ? 'rail' : ['TRAM', 'SUBWAY', 'METRO'].includes(l.mode) ? 'tram' : 'bus';
+
+export function prepLeg(l) {
+  const g = l.legGeometry;
+  let line = g?.points ? decode(g.points, g.precision ?? 6) : [];
+  if (line.length < 2) line = [[l.from.lat, l.from.lon], [l.to.lat, l.to.lon]];
+  const cum = cumulative(line);
+  const meters = l.distance || cum[cum.length - 1];
+  return { ...l, line, cum, meters, delay: 0, live: null };
+}
+export const prep = it => ({ ...it, legs: it.legs.map(prepLeg) });
+
+// Place every stop of a full trip along its line. Stops are ordered, so each search starts at the previous one.
+export function prepTrip(trip) {
+  const legs = trip.legs.filter(isRide).map(prepLeg);
+  const line = legs.flatMap(l => l.line), cum = cumulative(line);
+  const stops = [];
+  legs.forEach((l, i) => { if (i === 0) stops.push(l.from); stops.push(...(l.intermediateStops || []), l.to); });
+  let min = 0;
+  const out = stops.map(s => {
+    // Search a window ahead first, so loops and return streets do not grab a later pass.
+    const p = [s.lat, s.lon]; let hit = null;
+    for (const w of [3000, 15000, Infinity]) {
+      const end = cum.findIndex(c => c > min + w), n = end < 0 ? line.length : end + 1;
+      hit = project(p, line.slice(0, n), cum, min); if (hit.off < 120) break;
+    }
+    if (hit.off < 500) min = Math.max(min, hit.along);
+    return { name: s.name, id: s.stopId, lat: s.lat, lon: s.lon, along: min, t: T(s.scheduledDeparture || s.scheduledArrival) };
+  });
+  return { line, cum, stops: out, leg: legs[0] };
+}
+// Compare where the vehicle is with where the timetable says it should be.
+// The public feed runs about 15 minutes behind, so positions are aged, never treated as current.
+export const MAX_AGE = 25 * 60e3;
+export function vehicleDelay(trip, v) {
+  const at = T(v.recorded_at_time);
+  const start = trip.stops[0].t, p = [v.lat, v.lon];
+  let hit = project(p, trip.line, trip.cum);
+  if (hit.off > 400) return null;
+  const s = trip.stops;
+  // Parked at the first stop before departure time says nothing about the departure.
+  if (hit.along <= s[0].along + 150) return at < start ? null : { delay: at - start, along: hit.along, at };
+  let i = s.findIndex(x => x.along >= hit.along); if (i < 0) i = s.length - 1; if (i === 0) i = 1;
+  const a = s[i - 1], b = s[i], f = b.along > a.along ? Math.min(1, (hit.along - a.along) / (b.along - a.along)) : 1;
+  const sched = a.t + (b.t - a.t) * f, delay = at - sched;
+  if (Math.abs(delay) > 3 * 3600e3) return null;
+  return { delay, along: hit.along, at };
+}
+export function pickVehicle(rows, startMs, now = Date.now()) {
+  return rows.filter(r => Math.abs(T(r.siri_ride__scheduled_start_time) - startMs) < 90e3 && now - T(r.recorded_at_time) < MAX_AGE && T(r.recorded_at_time) < now + 120e3 && r.lat && r.lon)
+    .sort((a, b) => T(b.recorded_at_time) - T(a.recorded_at_time))[0] || null;
+}
+// Where the vehicle should be by now, if it kept the delay it had when last seen.
+export function estimate(trip, d, now = Date.now()) {
+  const s = trip.stops, t = now - d.delay; let i = s.findIndex(x => x.t >= t);
+  if (i < 0) i = s.length - 1; if (i === 0) i = 1;
+  const a = s[i - 1], b = s[i], f = b.t > a.t ? Math.max(0, Math.min(1, (t - a.t) / (b.t - a.t))) : 1;
+  const along = Math.max(d.along, a.along + (b.along - a.along) * f);
+  let k = trip.cum.findIndex(c => c >= along); if (k < 1) k = k < 0 ? trip.cum.length - 1 : 1;
+  const p = trip.line[k - 1], q = trip.line[k], g = trip.cum[k] > trip.cum[k - 1] ? (along - trip.cum[k - 1]) / (trip.cum[k] - trip.cum[k - 1]) : 0;
+  return { along, pos: [p[0] + (q[0] - p[0]) * g, p[1] + (q[1] - p[1]) * g] };
+}
+export const dep = l => l.realTime ? T(l.startTime) : T(l.scheduledStartTime || l.startTime) + l.delay;
+export const arr = l => l.realTime ? T(l.endTime) : T(l.scheduledEndTime || l.endTime) + l.delay;
+
+// Clock for the whole journey, from leg `idx` on. walkLeft = metres left in the current walk.
+export function retime(it, now, idx = 0, walkLeft = null, onboard = false) {
+  const legs = it.legs, times = []; let t = null, missed = -1;
+  const firstRide = legs.findIndex((l, i) => i >= idx && isRide(l));
+  if (firstRide < 0 && idx === 0 && walkLeft == null) t = Math.max(now, T(it.startTime));
+  if (idx > 0 || walkLeft != null) t = now;
+  if (t == null) { // not started: leave so as to reach the first ride on time
+    const w = legs.slice(0, firstRide).reduce((s, l) => s + l.duration * 1000, 0);
+    t = dep(legs[firstRide]) - w;
+  }
+  const leaveAt = t;
+  for (let i = idx; i < legs.length; i++) {
+    const l = legs[i];
+    if (isRide(l)) {
+      const d = dep(l), a = arr(l);
+      const riding = i === idx && onboard;
+      if (l.cancelled || (!riding && t > d + 45e3)) { if (missed < 0) missed = i; }
+      times[i] = { start: riding ? Math.min(d, now) : Math.max(t, d), end: Math.max(a, now) }; t = times[i].end;
+    } else {
+      const left = i === idx && walkLeft != null ? l.duration * Math.min(1, walkLeft / Math.max(1, l.meters)) : l.duration;
+      times[i] = { start: t, end: t + left * 1000 }; t = times[i].end;
+    }
+  }
+  return { times, eta: t, missed, leaveAt };
+}
+export function progress(leg, pos) {
+  if (!pos) return null;
+  const h = project(pos, leg.line, leg.cum), len = leg.cum[leg.cum.length - 1] || 1;
+  return { ...h, left: Math.max(0, (len - h.along) / len * leg.meters), toEnd: dist(pos, leg.line[leg.line.length - 1]) };
+}
+export function stopsLeft(leg, pos) {
+  const all = [...(leg.intermediateStops || []), leg.to]; if (!pos) return all.length;
+  const me = project(pos, leg.line, leg.cum).along;
+  return Math.max(1, all.filter(s => project([s.lat, s.lon], leg.line, leg.cum).along > me + 30).length);
+}
+export const walkMeters = it => it.legs.filter(l => !isRide(l)).reduce((s, l) => s + l.meters, 0);
+export const totalMeters = it => it.legs.reduce((s, l) => s + l.meters, 0);
+export const fmtDist = m => m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} מ׳` : `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} ק״מ`;
+export function fmtMin(ms) {
+  const m = Math.max(0, Math.round(ms / 60e3)); if (m < 1) return 'עכשיו'; if (m < 60) return `${m} דק׳`;
+  return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')} שע׳`;
+}
+export const clock = t => new Date(t).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jerusalem' });
+export const routeRef = id => (/(\d+)$/.exec(id || '') || [])[1];
