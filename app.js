@@ -149,23 +149,33 @@ function showFound(e = cur()) {
     : e.state === 'short' ? '<p class="empty">יש להקליד לפחות שתי אותיות.</p>' : e.state === 'load' ? skeleton
     : e.state === 'fail' ? '<div class="empty"><b>החיפוש לא זמין כרגע</b>כדאי לבדוק את החיבור לאינטרנט.<button class="go" data-a="research">ניסיון נוסף</button></div>'
     : e.found.length ? e.found.map((p, i) => row(p, i, p.kind || 'pin')).join('')
-    : `<div class="empty"><b>לא נמצאו תוצאות עבור ״${esc(e.q.trim())}״</b>כדאי לבדוק את האיות, או לחפש רחוב ועיר, למשל ״הרצל 10 חיפה״.</div>`);
+    : `<div class="empty"><b>לא נמצאו תוצאות עבור ״${esc(e.q.trim())}״</b>כדאי לבדוק את האיות, או לחפש רחוב ועיר, למשל ״הרצל 10 חיפה״. אפשר גם ללחוץ לחיצה ארוכה על המפה.</div>`);
 }
 function typed() {
   const e = cur(), q = $('#q').value.trim(); if (q === e.q.trim() && e.state !== 'fail') { e.q = $('#q').value; return; }
   e.q = $('#q').value; clearTimeout(stimer); sctl?.abort(); e.found = []; e.state = !q ? '' : q.length < 2 ? 'short' : 'load'; showFound(e);
   if (e.state === 'load') stimer = setTimeout(() => geocode(e), 280);
 }
+// Be'er Sheva publishes every house number in the city, far more than the map knows.
+async function beerSheva(h, signal) {
+  if (!/באר[\s-]?שבע/.test(h.street)) return []; const road = h.street.replace(/באר[\s-]?שבע/, '').replace(/[^\p{L}\s]/gu, ' ').trim(); if (!road) return [];
+  const r = await getJSON('https://data.gov.il/api/3/action/datastore_search?' + new URLSearchParams({ resource_id: '66755b06-bf71-4e4e-989b-e6ee98cffb68', q: road, filters: JSON.stringify({ HouseNuber: h.n }), limit: 10 }), 8000, signal);
+  return r.result.records.map(x => ({ type: 'ADDRESS', name: `${x.streetName} ${x.HouseNuber}${(x.letter || '').trim()}`, street: x.streetName, houseNumber: String(x.HouseNuber), lat: +x.lat, lon: +x.lon, areas: [{ name: 'באר שבע', default: true }] }));
+}
 async function geocode(e) {
   const q = e.q.trim(), ctl = sctl = new AbortController(); // starting a newer search aborts this one
-  const one = text => { const u = new URLSearchParams({ text, language: 'he' }); if (S.pos) { u.set('place', S.pos.map(x => x.toFixed(3)).join()); u.set('placeBias', '2'); } return getJSON(`${API}/v1/geocode?${u}`, 12000, ctl.signal); };
-  const alt = C.altQuery(q), got = await Promise.allSettled([one(q), ...(alt ? [one(alt)] : [])]); if (ctl.signal.aborted || e !== cur()) return;
+  const one = (text, more = {}) => { const u = new URLSearchParams({ text, language: 'he', ...more }); if (S.pos) { u.set('place', S.pos.map(x => x.toFixed(3)).join()); u.set('placeBias', '2'); } return getJSON(`${API}/v1/geocode?${u}`, 12000, ctl.signal); };
+  const alt = C.altQuery(q), house = C.splitHouse(q);
+  const got = await Promise.allSettled([one(q), ...(alt ? [one(alt)] : []), ...(house ? [one(house.street, { type: 'ADDRESS' }), beerSheva(house, ctl.signal)] : [])]);
+  // Unknown house number: look at the houses beside it.
+  if (house && !ctl.signal.aborted && !got.some(g => g.value?.some(m => parseInt(m.houseNumber) === house.n))) got.push(...await Promise.allSettled([house.n - 2, house.n + 2].filter(k => k > 0).map(k => one(house.at(k), { type: 'ADDRESS' }))));
+  if (ctl.signal.aborted || e !== cur()) return;
   if (got.every(g => g.status === 'rejected')) { e.state = 'fail'; return showFound(e); }
   const seen = new Set(), all = got.flatMap(g => g.value || []).filter(m => m.lat > 29 && m.lat < 33.6 && m.lon > 34 && m.lon < 36).map(m => {
     const areas = m.areas || [], city = (areas.find(a => a.default) || areas.find(a => a.adminLevel === 8) || areas.at(-1))?.name || '', addr = [m.street, m.houseNumber].filter(Boolean).join(' '), stop = m.type === 'STOP', kind = stop ? stopKind(m) : 'pin';
-    return { name: m.name || addr, sub: [stop ? (kind === 'rail' ? 'תחנת רכבת' : /מוניות/.test(m.name) ? 'תחנת מוניות' : 'תחנה') : m.name !== addr ? addr : '', city].filter(Boolean).join(', '), lat: m.lat, lon: m.lon, stop, kind, city, street: m.type === 'ADDRESS', modes: m.modes, category: m.category, importance: m.importance };
+    return { name: m.name || addr, sub: [stop ? (kind === 'rail' ? 'תחנת רכבת' : /מוניות/.test(m.name) ? 'תחנת מוניות' : 'תחנה') : m.name !== addr ? addr : '', city].filter(Boolean).join(', '), lat: m.lat, lon: m.lon, stop, kind, city, street: m.type === 'ADDRESS', road: m.street || m.name, house: m.houseNumber, modes: m.modes, category: m.category, importance: m.importance };
   }).filter(p => { const k = p.name + p.sub; return !seen.has(k) && seen.add(k); });
-  e.found = C.rankPlaces(all, q, S.pos).slice(0, 12); e.state = 'done'; showFound(e);
+  e.found = C.rankPlaces(C.placeHouse(all, q), q, S.pos).slice(0, 12); e.state = 'done'; showFound(e);
 }
 function pick(p) {
   const { f, as } = cur(); p = p.here ? HERE : { name: p.name, sub: p.sub, lat: p.lat, lon: p.lon, stop: p.stop };
