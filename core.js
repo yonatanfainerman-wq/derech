@@ -28,6 +28,8 @@ export function project(p, line, cum, min = 0) {
 }
 export const T = s => s ? Date.parse(s) : NaN;
 export const isRide = l => !['WALK', 'BIKE', 'CAR', 'FOOT'].includes(l.mode);
+// The router sometimes flags a walk as cancelled. Only a ride can be.
+export const isCancelled = l => !!l.cancelled && isRide(l);
 const RAIL = ['RAIL', 'HIGHSPEED_RAIL', 'LONG_DISTANCE', 'NIGHT_RAIL', 'REGIONAL_FAST_RAIL', 'REGIONAL_RAIL', 'SUBURBAN'];
 export const kind = l => !isRide(l) ? 'walk' : RAIL.includes(l.mode) ? 'rail' : ['TRAM', 'SUBWAY', 'METRO'].includes(l.mode) ? 'tram' : 'bus';
 
@@ -110,7 +112,7 @@ export function retime(it, now, idx = 0, walkLeft = null, onboard = false) {
     if (isRide(l)) {
       const d = dep(l), a = arr(l);
       const riding = i === idx && onboard;
-      if (l.cancelled || (!riding && t > d + 45e3)) { if (missed < 0) missed = i; }
+      if (isCancelled(l) || (!riding && t > d + 45e3)) { if (missed < 0) missed = i; }
       times[i] = { start: riding ? Math.min(d, now) : Math.max(t, d), end: Math.max(a, now) }; t = times[i].end;
     } else {
       const left = i === idx && walkLeft != null ? l.duration * Math.min(1, walkLeft / Math.max(1, l.meters)) : l.duration;
@@ -131,18 +133,28 @@ export function stopsLeft(leg, pos) {
 }
 export const walkMeters = it => it.legs.filter(l => !isRide(l)).reduce((s, l) => s + l.meters, 0);
 export const totalMeters = it => it.legs.reduce((s, l) => s + l.meters, 0);
-// Join several searches: drop repeats, then journeys that another one beats on every count. Best arrival first.
-export function merge(list, now) {
+// Glue the latest way of reaching a station in time to a journey that starts there.
+export function join(ways, onward, station) {
+  const k = onward.legs.findIndex(isRide), start = dep(onward.legs[k]);
+  const way = ways.filter(w => T(w.endTime) <= start - 60e3).sort((x, y) => T(y.startTime) - T(x.startTime))[0]; if (!way) return null;
+  const legs = way.legs.map((l, i) => i === way.legs.length - 1 ? { ...l, to: { ...l.to, name: station } } : l);
+  return { ...onward, startTime: way.startTime, legs: [...legs, ...onward.legs.slice(k)] };
+}
+// Join several searches and drop repeats. best: journeys no other one beats on every count. rest: everything else.
+export const keyOf = it => it.legs.filter(isRide).map(l => l.tripId + '@' + l.from.name).join('|') || 'walk';
+export function merge(list, now, arriveBy = false) {
   const seen = new Set(), x = [];
   for (const it of list) {
-    const rides = it.legs.filter(isRide), k = rides.map(l => l.tripId + '@' + l.from.name).join('|') || 'walk'; if (seen.has(k)) continue; seen.add(k);
-    const r = retime(it, now); x.push({ it, eta: r.eta, leave: r.leaveAt, n: rides.length, walk: walkMeters(it) });
+    const k = keyOf(it); if (seen.has(k)) continue; seen.add(k);
+    const r = retime(it, now); x.push({ it, eta: r.eta, leave: r.leaveAt, n: it.legs.filter(isRide).length, walk: walkMeters(it) });
   }
-  x.sort((a, b) => a.eta - b.eta || a.n - b.n || b.leave - a.leave);
-  // Far slower than the best is noise, not an option.
-  const limit = x.length ? now + (x[0].eta - now) * 1.5 + 15 * 60e3 : 0;
-  return x.filter((a, i) => a.eta <= limit && !x.some((b, j) => j !== i && b.eta <= a.eta && b.leave >= a.leave && b.n <= a.n && b.walk <= a.walk + 100 &&
-    (b.eta < a.eta || b.leave > a.leave || b.n < a.n || j < i))).map(a => a.it);
+  x.sort(arriveBy ? (a, b) => b.leave - a.leave || a.n - b.n : (a, b) => a.eta - b.eta || a.n - b.n || b.leave - a.leave);
+  const beaten = (a, i) => x.some((b, j) => j !== i && b.eta <= a.eta && b.leave >= a.leave && b.n <= a.n && b.walk <= a.walk + 100 &&
+    (b.eta < a.eta || b.leave > a.leave || b.n < a.n || j < i));
+  // Far slower than the best is noise at first sight, so it waits under "more".
+  const quick = Math.min(...x.map(a => a.eta - a.leave)), first = x.length ? Math.min(...x.map(a => a.eta)) : 0, start = Math.min(now, ...x.map(a => a.leave));
+  const ok = (a, i) => !beaten(a, i) && (arriveBy ? a.eta - a.leave <= quick * 1.6 + 9e5 : a.eta <= Math.max(now, start) + (first - Math.max(now, start)) * 1.5 + 9e5);
+  const best = x.filter(ok); return { best: best.map(a => a.it), rest: x.filter(a => !best.includes(a)).map(a => a.it) };
 }
 export const fmtDist = m => m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} מ׳` : `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} ק״מ`;
 export function fmtMin(ms) {

@@ -12,7 +12,7 @@ const P = {
 const I = n => `<svg viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
 const store = { get: (k, d) => { try { return JSON.parse(localStorage[k]) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage[k] = JSON.stringify(v); } catch {} } };
 
-const S = { view: 'home', pos: null, from: null, to: null, list: [], sort: 'fast', mode: 'all', it: null, idx: 0, onboard: false, better: null, error: '', loading: false, warned: '' };
+const S = { view: 'home', pos: null, from: null, to: null, list: [], sort: 'fast', mode: 'all', when: { type: 'now' }, pool: [], it: null, idx: 0, onboard: false, better: null, error: '', loading: false, warned: '' };
 const HERE = { name: 'המיקום שלי', here: true };
 const origin = () => !S.from || S.from.here ? S.pos : [S.from.lat, S.from.lon];
 let toastT; function toast(m) { const t = $('#toast'); t.textContent = m; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 3500); }
@@ -65,7 +65,7 @@ function drawRoute() {
 }
 function fit(pts) {
   if (!map || !pts.length) return; const b = new maplibregl.LngLatBounds(); pts.forEach(p => b.extend([p[1], p[0]]));
-  map.fitBounds(b, { padding: { top: 110, bottom: Math.min(innerHeight * .6, $('#sheet').offsetHeight) + 50, left: 45, right: 45 }, maxZoom: 16, duration: 600 });
+  map.fitBounds(b, { padding: { top: 150, bottom: Math.min(innerHeight * .6, $('#panel').offsetHeight) + 50, left: 45, right: 45 }, maxZoom: 16, duration: 600 });
 }
 
 // ---------- location
@@ -120,38 +120,64 @@ function setDest(p) { S.to = p; S.from ||= HERE; S.view = 'results'; watch(); pl
 let planN = 0;
 const hasRail = i => i.legs.some(l => C.kind(l) === 'rail');
 let stationsP; const stations = () => stationsP ||= getJSON(`${API}/v1/map/stops?` + new URLSearchParams({ min: '29.4,35.7', max: '33.4,34.2', modes: 'REGIONAL_RAIL', grouped: true, language: 'he' })).catch(e => { stationsP = null; throw e; });
-const planUrl = (a, b, extra = {}) => `${API}/v5/plan?` + new URLSearchParams({ fromPlace: a.join(), toPlace: b.join(), time: new Date().toISOString(), numItineraries: 6, maxPreTransitTime: 1500, maxPostTransitTime: 1500, language: 'he', ...extra });
+const planUrl = (a, b, extra = {}) => `${API}/v5/plan?` + new URLSearchParams({ fromPlace: a.join(), toPlace: b.join(), time: new Date().toISOString(), numItineraries: 8, maxPreTransitTime: 1500, maxPostTransitTime: 1500, language: 'he', ...extra });
 async function query(a, b, extra) {
   const r = await getJSON(planUrl(a, b, extra), 30000), now = Date.now();
-  return [...(r.direct || []).filter(d => d.duration < 5400), ...(r.itineraries || [])].filter(i => i.legs?.length).map(C.prep).filter(i => !i.legs.some(l => l.cancelled) && (!i.legs.some(C.isRide) || C.retime(i, now).leaveAt > now - 60e3));
+  return [...(r.direct || []).filter(d => d.duration < 5400), ...(r.itineraries || [])].filter(i => i.legs?.length).map(C.prep).filter(i => !i.legs.some(C.isCancelled) && (!i.legs.some(C.isRide) || C.retime(i, now).leaveAt > now - 60e3));
 }
 const nearRail = async (p, n) => [...await stations()].map(s => ({ ...s, d: C.dist(p, [s.lat, s.lon]) })).sort((x, y) => x.d - y.d).slice(0, n);
 // The router keeps only a few journeys, so the search is run several ways and merged: anything goes, buses only,
 // and through the railway stations nearest each end (which finds bus + train combinations).
-async function fetchPlans(a, b) {
-  const mode = S.mode, jobs = [];
-  if (mode !== 'bus') jobs.push(query(a, b));
-  if (mode !== 'rail') jobs.push(query(a, b, { transitModes: 'BUS,COACH,TRAM,SUBWAY,FUNICULAR' }));
+// The router misses some walks between a bus stop and a railway station, and with them whole journeys. So plan each
+// half ourselves: trains onward from the nearby stations, then the latest way to be on the platform in time.
+async function viaStations(a, b, when) {
+  const near = (await nearRail(a, 4)).filter(s => s.d < 12000 && s.d < C.dist(a, b) / 2), arrive = when.type === 'arr', now = Date.now();
+  const time = when.type === 'now' ? {} : { time: new Date(when.t).toISOString(), arriveBy: arrive };
+  const onward = (await Promise.allSettled(near.map(async s => (await query([s.stopId], b, time)).filter(i => C.kind(i.legs.find(C.isRide) || i.legs[0]) === 'rail').map(it => ({ s, it, start: C.dep(it.legs.find(C.isRide)), eta: C.T(it.endTime) }))))).flatMap(r => r.value || []);
+  // One look per train: the same train can be caught at several stations, so keep them all but only for the best few arrivals.
+  onward.sort((x, y) => arrive ? y.start - x.start : x.eta - y.eta || y.start - x.start);
+  const reachable = onward.filter(o => arrive || o.start - Math.max(now, when.t || 0) > o.s.d / 8000 * 3600e3 / 3);
+  return (await Promise.allSettled(reachable.slice(0, 8).map(async o => {
+    const to = await query(a, [o.s.lat, o.s.lon], { time: new Date(o.start - 120e3).toISOString(), arriveBy: true, numItineraries: 3 });
+    return C.join(to.filter(i => C.retime(i, now).leaveAt > now - 60e3), o.it, o.s.name);
+  }))).map(r => r.value).filter(Boolean);
+}
+async function fetchPlans(a, b, when = { type: 'now' }) {
+  const mode = S.mode, jobs = [], t = when.type === 'now' ? {} : { time: new Date(when.t).toISOString(), arriveBy: when.type === 'arr' };
+  if (mode !== 'bus') jobs.push(query(a, b, t));
+  if (mode !== 'rail') jobs.push(query(a, b, { ...t, transitModes: 'BUS,COACH,TRAM,SUBWAY,FUNICULAR' }));
   if (mode === 'rail' || mode === 'all' && C.dist(a, b) > 5000) jobs.push((async () => {
-    const wide = mode === 'rail', ids = new Set([...await nearRail(a, wide ? 3 : 2), ...await nearRail(b, wide ? 2 : 1)].map(s => s.stopId));
-    return (await Promise.allSettled([...ids].map(via => query(a, b, { via })))).flatMap(g => g.value || []);
+    const [last] = await nearRail(b, 1), [thru, joined] = await Promise.allSettled([query(a, b, { ...t, via: last.stopId }), viaStations(a, b, when)]);
+    return [...thru.value || [], ...joined.value || []];
   })());
   const got = await Promise.allSettled(jobs); if (got.every(g => g.status === 'rejected')) throw got[0].reason;
-  const all = C.merge(got.flatMap(g => g.value || []).filter(i => mode !== 'rail' || hasRail(i)), Date.now()), top = all.slice(0, 7);
+  const { best, rest } = C.merge(got.flatMap(g => g.value || []).filter(i => mode !== 'rail' || hasRail(i)), Date.now(), when.type === 'arr');
+  const top = best.slice(0, 8);
   // Always leave one train and one bus-only journey in view to compare, when they exist.
-  for (const want of [hasRail, i => !hasRail(i)]) { const x = all.find(want); if (x && !top.includes(x)) top.push(x); }
-  return top;
+  for (const want of [hasRail, i => !hasRail(i)]) { const x = [...best, ...rest].find(want); if (x && !top.includes(x)) top.push(x); }
+  return { top, rest: [...best, ...rest].filter(i => !top.includes(i)) };
+}
+// "More": first what was already found but held back, then later departures.
+async function more() {
+  if (S.busy) return; const n = planN;
+  if (!S.pool.length) {
+    S.busy = true; render(); const last = Math.max(...S.list.map(i => C.retime(i, Date.now()).leaveAt)), early = Math.min(...S.list.map(i => C.retime(i, Date.now()).eta));
+    try { const r = await fetchPlans(origin(), [S.to.lat, S.to.lon], S.when.type === 'arr' ? { type: 'arr', t: early - 60e3 } : { type: 'dep', t: Math.max(Date.now(), last) + 60e3 }); if (n !== planN) return;
+      const have = new Set(S.list.map(C.keyOf)); S.pool = [...r.top, ...r.rest].filter(i => !have.has(C.keyOf(i))); if (!S.pool.length) toast('לא נמצאו עוד מסלולים');
+    } catch { toast('לא הצלחנו לטעון עוד מסלולים'); } finally { S.busy = false; }
+  }
+  S.list.push(...S.pool.splice(0, 6)); sortList(); render(); live();
 }
 
 async function plan() {
-  const n = ++planN; S.list = []; S.it = null; S.error = ''; S.loading = true; mark('veh', null); render();
+  const n = ++planN; S.list = []; S.pool = []; S.busy = false; S.it = null; S.error = ''; S.loading = true; mark('veh', null); render();
   if (!origin()) { watch(); if (S.denied) { S.error = 'loc'; S.loading = false; render(); } return; }
-  try { const l = await fetchPlans(origin(), [S.to.lat, S.to.lon]); if (n !== planN) return; S.list = l; if (!l.length) S.error = 'none'; }
+  try { const r = await fetchPlans(origin(), [S.to.lat, S.to.lon], S.when); if (n !== planN) return; S.list = r.top; S.pool = r.rest; if (!S.list.length) S.error = 'none'; }
   catch (e) { console.warn(e); if (n !== planN) return; S.error = 'net'; }
   S.loading = false; sortList(); S.it = S.list[0] || null; render(); drawRoute(); if (S.it) fit(S.it.legs.flatMap(x => x.line)); live();
 }
 function sortList() {
-  const now = Date.now(), key = { fast: i => C.retime(i, now).eta, walk: C.walkMeters, change: i => i.legs.filter(C.isRide).length * 1e9 + C.retime(i, now).eta - now }[S.sort];
+  const now = Date.now(), key = { fast: i => S.when.type === 'arr' ? -C.retime(i, now).leaveAt : C.retime(i, now).eta, walk: C.walkMeters, change: i => i.legs.filter(C.isRide).length * 1e9 + C.retime(i, now).eta - now }[S.sort];
   // A journey whose connection breaks goes last, whatever the sort.
   S.list.sort((a, b) => (C.retime(a, now).missed >= 0) - (C.retime(b, now).missed >= 0) || key(a) - key(b));
 }
@@ -221,7 +247,7 @@ async function recheck(force) {
   if (!force && (S.onboard || r.missed < 0) && now - (S.checked || 0) < 120e3) return;
   if (S.onboard) return; // cannot change vehicles mid-ride
   const a = livePos(); if (!a) return; S.checked = now;
-  try { const it = S.it, l = await fetchPlans(a, [S.to.lat, S.to.lon]); if (S.it !== it || S.view !== 'nav') return;
+  try { const it = S.it, { top: l } = await fetchPlans(a, [S.to.lat, S.to.lon]); if (S.it !== it || S.view !== 'nav') return;
     const best = l.filter(i => C.retime(i, now).missed < 0).sort((x, y) => C.retime(x, now).eta - C.retime(y, now).eta)[0];
     S.better = best && (timing().missed >= 0 || C.retime(best, now).eta < timing().eta - 3 * 60e3) ? best : null; renderNav();
   } catch {}
@@ -273,8 +299,12 @@ function status(l) {
   const d = Math.round((C.dep(l) - C.T(l.scheduledStartTime)) / 60e3);
   return `<span class="live on ${d > 1 ? 'late' : ''}">${d > 1 ? `באיחור ${d} דק׳` : d < -1 ? `מקדים ב־${-d} דק׳` : 'בזמן'}</span>`;
 }
-const strip = it => `<div class="legs">${it.legs.filter(l => C.isRide(l) || l.meters > 60).map(l => C.isRide(l) ? chip(l) : `<span class="w">${I('walk')}${Math.max(1, Math.round(l.duration / 60))}</span>`).join('<i>·</i>')}</div>`;
+const walkMs = legs => legs.filter(l => !C.isRide(l)).reduce((s, l) => s + l.duration * 1000, 0);
+const walkText = it => `${C.fmtMin(Math.max(60e3, walkMs(it.legs)))} (${C.fmtDist(C.walkMeters(it))})`;
+const strip = it => `<div class="legs">${it.legs.filter(l => C.isRide(l) || l.meters > 60).map(l => C.isRide(l) ? chip(l) : `<span class="w">${I('walk')}${Math.max(1, Math.round(l.duration / 60))} דק׳</span>`).join('<i>·</i>')}</div>`;
 function render() {
+  if (['when', 'whenT', 'sort'].includes(document.activeElement?.id)) return; // a native picker is open
+  $('#panel').className = S.view;
   const top = $('#top'), sh = $('#sheet'), keep = sh.scrollTop, open = [...sh.querySelectorAll('details')].map(d => d.open);
   if (S.view === 'nav') renderNav();
   else if (S.view === 'home') {
@@ -284,24 +314,38 @@ function render() {
     const tip = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone && !store.get('tip');
     sh.innerHTML = (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + (rec.length ? `<h2>אחרונים</h2>${rec.map((p, i) => row(p, i, 'clock').replace('"pick"', '"recent"')).join('')}` : '') + (nearList.length ? `<h2>תחנות קרובות</h2>${nearList.map(stopRow).join('')}` : ''); loadNear();
   } else {
-    top.innerHTML = `<div class="trip"><button data-a="back" aria-label="חזרה">${I('back')}</button><button class="pts" data-a="editFrom"><small class="cut">מ־${esc((S.from || HERE).name)}</small></button><button class="pts" data-a="search"><b class="cut">${esc(S.to?.name)}</b></button><button data-a="swap" aria-label="החלפת כיוון">${I('swap')}</button></div>`;
+    top.innerHTML = `<div class="trip"><button data-a="back" aria-label="חזרה">${I('back')}</button><div class="pts"><button data-a="editFrom"><i></i><span class="cut">${esc((S.from || HERE).name)}</span></button><button data-a="search"><i class="end"></i><b class="cut">${esc(S.to?.name)}</b></button></div><button data-a="swap" aria-label="החלפת כיוון">${I('swap')}</button></div>`;
     if (S.view === 'done') sh.innerHTML = `<div class="empty"><b>הגעת ליעד</b>${esc(S.to.name)}<button class="go" data-a="home">סיום</button></div>`;
     else if (S.view === 'detail') sh.innerHTML = detail();
     else if (S.loading) sh.innerHTML = `${modes()}<b>${origin() ? 'מחפש את הדרך המהירה' : 'מאתר את המיקום שלך'}</b><div class="load"></div><div class="load"></div>`;
-    else if (S.error) { const [a, b, c, d] = { loc: ['אין גישה למיקום', 'אפשר לאשר מיקום בהגדרות הטלפון, או לבחור נקודת יציאה.', 'editFrom', 'בחירת נקודת יציאה'], net: ['לא הצלחנו לחשב מסלול', 'כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.', 'retry', 'ניסיון נוסף'], none: ['לא נמצאה דרך עכשיו', 'ייתכן שאין תחבורה ציבורית בשעה הזו.', 'retry', 'ניסיון נוסף'] }[S.error === 'none' && S.mode !== 'all' ? 'mode' : S.error] || [S.mode === 'rail' ? 'לא נמצאה נסיעה ברכבת' : 'לא נמצאה נסיעה באוטובוס', 'אפשר לבדוק דרכים אחרות להגיע.', 'anyMode', 'הצגת כל הדרכים']; sh.innerHTML = `${S.error === 'loc' ? '' : modes()}<div class="empty"><b>${a}</b>${b}<button class="go" data-a="${c}">${d}</button></div>`; }
-    else sh.innerHTML = `${modes()}<div class="seg sort">${[['fast', 'הכי מהיר'], ['walk', 'פחות הליכה'], ['change', 'פחות החלפות']].map(([k, t]) => `<button data-a="sort" data-k="${k}" aria-pressed="${S.sort === k}">${t}</button>`).join('')}</div>` + S.list.map(card).join('');
+    else if (S.error) { const [a, b, c, d] = { loc: ['אין גישה למיקום', 'אפשר לאשר מיקום בהגדרות הטלפון, או לבחור נקודת יציאה.', 'editFrom', 'בחירת נקודת יציאה'], net: ['לא הצלחנו לחשב מסלול', 'כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.', 'retry', 'ניסיון נוסף'], none: ['לא נמצאה דרך עכשיו', 'ייתכן שאין תחבורה ציבורית בשעה הזו. אפשר לבחור שעה אחרת.', 'retry', 'ניסיון נוסף'] }[S.error === 'none' && S.mode !== 'all' ? 'mode' : S.error] || [S.mode === 'rail' ? 'לא נמצאה נסיעה ברכבת' : 'לא נמצאה נסיעה באוטובוס', 'אפשר לבדוק דרכים אחרות להגיע.', 'anyMode', 'הצגת כל הדרכים']; sh.innerHTML = `${S.error === 'loc' ? '' : modes()}<div class="empty"><b>${a}</b>${b}<button class="go" data-a="${c}">${d}</button></div>`; }
+    else sh.innerHTML = modes() + S.list.map(card).join('') + `<button class="go ghost" data-a="more" ${S.busy ? 'disabled' : ''}>${S.busy ? 'מחפש…' : 'עוד מסלולים'}</button>`;
   }
   sh.querySelectorAll('details').forEach((d, i) => d.open = open[i]); sh.scrollTop = keep; size();
 }
-const modes = () => `<div class="seg mode">${[['all', 'הכול'], ['rail', 'רכבת'], ['bus', 'אוטובוס']].map(([k, t]) => `<button data-a="mode" data-k="${k}" aria-pressed="${S.mode === k}">${k === 'all' ? '' : I(k)}${t}</button>`).join('')}</div>`;
-const size = () => document.documentElement.style.setProperty('--h', $('#sheet').offsetHeight + 'px');
+const opts = (list, cur) => list.map(([k, t]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${t}</option>`).join('');
+const localInput = t => { const d = new Date(t); return new Date(t - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16); };
+const modes = () => `<div class="seg mode">${[['all', 'הכול'], ['rail', 'רכבת'], ['bus', 'אוטובוס']].map(([k, t]) => `<button data-a="mode" data-k="${k}" aria-pressed="${S.mode === k}">${k === 'all' ? '' : I(k)}${t}</button>`).join('')}</div>
+<div class="opts"><select id="when" aria-label="מתי נוסעים">${opts([['now', 'יציאה עכשיו'], ['dep', 'יציאה ב־'], ['arr', 'הגעה עד']], S.when.type)}</select>${S.when.type === 'now' ? '' : `<input id="whenT" type="datetime-local" aria-label="תאריך ושעה" value="${localInput(S.when.t)}">`}<select id="sort" aria-label="סדר התוצאות">${opts([['fast', 'הכי מהיר'], ['walk', 'פחות הליכה'], ['change', 'פחות החלפות']], S.sort)}</select></div>`;
+document.addEventListener('change', e => {
+  const { id, value } = e.target; if (!['when', 'whenT', 'sort'].includes(id)) return; e.target.blur();
+  if (id === 'sort') { S.sort = value; sortList(); return render(); }
+  if (id === 'when') S.when = value === 'now' ? { type: 'now' } : { type: value, t: value === 'arr' ? Math.max(Date.now(), ...S.list.slice(0, 1).map(i => C.retime(i, Date.now()).eta)) + 3600e3 : S.when.t || Date.now() + 1800e3 };
+  else if (value) S.when.t = new Date(value).getTime(); plan();
+});
+const size = () => document.documentElement.style.setProperty('--h', $('#panel').offsetHeight + 'px');
+const day = t => { const f = x => new Date(x).toLocaleDateString('he-IL', { weekday: 'long', timeZone: 'Asia/Jerusalem' }); return f(t) === f(Date.now()) && t - Date.now() < 864e5 ? '' : f(t); };
 function card(it, i) {
-  const now = Date.now(), r = C.retime(it, now), f = it.legs.find(C.isRide), tr = it.legs.find(l => C.kind(l) === 'rail');
-  return `<button class="card" data-a="open" data-i="${i}"><span class="head">${r.missed >= 0 ? '<span class="big">לא ודאי</span>' : `<span class="big">${C.fmtMin(r.eta - now)}</span><span>הגעה <b>${C.clock(r.eta)}</b></span>`}</span>${strip(it)}${tr ? `<small>רכבת מתחנת ${esc(name(tr.from))} ב־${C.clock(C.dep(tr))}, ירידה בתחנת ${esc(name(tr.to))}</small>` : ''}
-  <span class="head">${r.missed >= 0 ? '<span class="live late">ההחלפה לא תספיק</span>' : f ? status(f) : '<span class="live plan">הליכה בלבד</span>'}<small>${f ? `יציאה ${r.leaveAt - now < 45e3 ? 'עכשיו' : 'בעוד ' + C.fmtMin(r.leaveAt - now)} · ` : ''}${C.fmtDist(C.totalMeters(it))}</small></span></button>`;
+  const now = Date.now(), r = C.retime(it, now), f = it.legs.find(C.isRide), wait = r.leaveAt - now, bad = r.missed >= 0, n = it.legs.filter(C.isRide).length;
+  const best = i === 0 && !bad && S.sort === 'fast' && S.when.type !== 'arr';
+  return `<button class="card ${best ? 'best' : ''}" data-a="open" data-i="${i}"><span class="head"><span class="big">${C.clock(r.leaveAt)}<i></i>${bad ? '?' : C.clock(r.eta)}</span><b class="dur">${bad ? 'לא ודאי' : C.fmtMin(r.eta - r.leaveAt)}</b></span>
+  <span class="when">${best ? '<b class="tag">הכי מהיר</b>' : ''}${day(r.leaveAt) ? `יום ${day(r.leaveAt).replace('יום ', '')}` : wait < 45e3 ? 'לצאת עכשיו' : `לצאת בעוד ${C.fmtMin(wait)}`}</span>${strip(it)}
+  <span class="wk">${I('walk')}הליכה ${walkText(it)}</span>
+  ${f ? `<small>עולים ב${esc(name(f.from))} ב־${C.clock(C.dep(f))}</small>` : ''}
+  <span class="head">${bad ? '<span class="live late">ההחלפה לא תספיק</span>' : f ? status(f) : '<span class="live plan">הליכה בלבד</span>'}<small>${n > 1 ? (n === 2 ? 'החלפה אחת' : n - 1 + ' החלפות') : f ? 'ללא החלפות' : ''}</small></span></button>`;
 }
 // A broken connection makes the arrival time meaningless, so none is shown.
-const stats = (ms, m, eta, bad) => `<div class="stats"><div><b>${bad ? '–' : C.fmtMin(ms)}</b><small>זמן שנותר</small></div><div><b>${C.fmtDist(m)}</b><small>מרחק שנותר</small></div><div><b>${bad ? '–' : C.clock(eta)}</b><small>שעת הגעה</small></div></div>`;
+const stats = (ms, m, eta, bad, walk) => `<div class="stats"><div><b>${bad ? '–' : C.fmtMin(ms)}</b><small>זמן שנותר</small></div><div><b>${C.fmtDist(m)}</b><small>מרחק שנותר</small></div><div><b>${bad ? '–' : C.clock(eta)}</b><small>שעת הגעה</small></div></div>${walk >= 30e3 ? `<p class="wk">${I('walk')}מתוך זה ${C.fmtMin(Math.max(60e3, walk))} הליכה</p>` : ''}`;
 function timeline(r, from = 0) {
   const li = S.it.legs.map((l, i) => {
     const t = r.times[i], past = i < from, st = t ? C.clock(t.start) : '', n = (l.intermediateStops || []).length + 1;
@@ -313,14 +357,14 @@ function timeline(r, from = 0) {
 }
 function detail() {
   const now = Date.now(), r = C.retime(S.it, now);
-  return `${r.missed >= 0 ? '<div class="alert"><span>לפי המצב עכשיו לא תספיק את ההחלפה</span></div>' : ''}${strip(S.it)}${stats(r.eta - now, C.totalMeters(S.it), r.eta, r.missed >= 0)}<button class="go" data-a="start">יוצאים לדרך</button>${timeline(r)}`;
+  return `${r.missed >= 0 ? '<div class="alert"><span>לפי המצב עכשיו לא תספיק את ההחלפה</span></div>' : ''}${strip(S.it)}${stats(r.eta - now, C.totalMeters(S.it), r.eta, r.missed >= 0, walkMs(S.it.legs))}<button class="go" data-a="start">יוצאים לדרך</button>${timeline(r)}`;
 }
 function renderNav() {
   if (S.view !== 'nav') return; const now = Date.now(), l = leg(), r = timing(), pos = livePos(), p = pos && C.progress(l, pos), sh = $('#sheet'), keep = sh.scrollTop, open = [...sh.querySelectorAll('details')].map(d => d.open);
   const next = S.it.legs[S.idx + 1], left = (p && p.off < 500 && (S.onboard || !C.isRide(l)) ? p.left : l.meters) + S.it.legs.slice(S.idx + 1).reduce((s, x) => s + x.meters, 0);
   let h, sub, badge, btn;
   if (!C.isRide(l)) {
-    badge = I('walk'); h = `${C.fmtDist(p && p.off < 500 ? p.left : l.meters)} עד ${esc(name(l.to))}`; btn = next ? 'הגעתי לתחנה' : 'הגעתי';
+    const wm = p && p.off < 500 ? p.left : l.meters; badge = I('walk'); h = `${C.fmtMin(Math.max(60e3, l.duration * 1000 * Math.min(1, wm / Math.max(1, l.meters))))} הליכה (${C.fmtDist(wm)}) עד ${esc(name(l.to))}`; btn = next ? 'הגעתי לתחנה' : 'הגעתי';
     sub = next && C.isRide(next) ? `${chip(next)} ${C.dep(next) > now ? 'יוצא בעוד ' + C.fmtMin(C.dep(next) - now) : 'אמור לצאת עכשיו'}` : 'הליכה';
   } else if (!S.onboard) {
     badge = `<bdi>${esc(label(l)).slice(0, 5)}</bdi>`; h = C.dep(l) - now < 45e3 ? 'מגיע עכשיו' : `מגיע בעוד ${C.fmtMin(C.dep(l) - now)}`; btn = 'עליתי';
@@ -332,7 +376,7 @@ function renderNav() {
   $('#top').innerHTML = '';
   sh.innerHTML = `${S.better ? `<div class="alert"><span>${r.missed >= 0 ? 'יש מסלול חלופי' : 'יש דרך מהירה יותר'}, הגעה ${C.clock(C.retime(S.better, now).eta)}</span><button data-a="switch">מעבר</button></div>` : r.missed >= 0 ? `<div class="alert"><span>${S.it.legs[r.missed].cancelled ? 'הנסיעה בוטלה' : 'לא תספיק את הנסיעה הבאה'}</span><button data-a="replan">מסלול חדש</button></div>` : ''}
   <div class="now ${C.kind(l)}"><span class="badge">${badge}</span><div><h1>${h}</h1><small>${sub}</small></div></div>
-  ${stats(r.eta - now, left, r.eta, r.missed >= 0)}
+  ${stats(r.eta - now, left, r.eta, r.missed >= 0, walkMs(S.it.legs.slice(S.idx + 1)) + (C.isRide(l) ? 0 : l.duration * 1000 * (p && p.off < 500 ? Math.min(1, p.left / Math.max(1, l.meters)) : 1)))}
   <div class="two"><button class="go" data-a="step">${btn}</button><button class="go ghost" data-a="stop" style="flex:.5">סיום</button></div>
   ${C.isRide(l) ? `<p style="margin-top:12px">${status(l)}${l.live ? ` <small>${ageText(l)}</small>` : ''}</p>` : ''}${timeline(r, S.idx)}`;
   sh.querySelectorAll('details').forEach((d, i) => d.open = open[i]); sh.scrollTop = keep; size();
@@ -340,7 +384,7 @@ function renderNav() {
 }
 
 // ---------- actions
-const goHome = () => { S.view = 'home'; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; planN++; mark('veh', null); drawRoute(); render(); };
+const goHome = () => { S.view = 'home'; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; S.when = { type: 'now' }; S.pool = []; planN++; mark('veh', null); drawRoute(); render(); };
 const endNav = () => { native('keepOn', false); lock?.release?.(); lock = null; mark('veh', null); };
 const A = {
   tip: () => { store.set('tip', 1); render(); },
@@ -348,14 +392,21 @@ const A = {
   recent: d => setDest(store.get('recent', [])[d.i]), quick: d => { const p = store.get(d.k); p ? setDest(p) : openSearch('to', d.k); },
   back: () => { if (S.view === 'detail') { S.view = 'results'; render(); } else goHome(); }, home: () => { endNav(); goHome(); }, retry: () => { S.denied = false; plan(); },
   swap: () => { const f = S.from || HERE, here = f.here && S.pos ? { name: 'המיקום שיצאתי ממנו', lat: S.pos[0], lon: S.pos[1] } : f; if (here.here) return toast('עוד לא נמצא המיקום שלך'); [S.from, S.to] = [S.to, here]; S.view = 'results'; plan(); },
-  mode: d => { if (S.mode !== d.k) { S.mode = d.k; plan(); } }, anyMode: () => { S.mode = 'all'; plan(); },
-  sort: d => { S.sort = d.k; sortList(); render(); }, open: d => { S.it = S.list[d.i]; S.view = 'detail'; $('#sheet').scrollTop = 0; render(); drawRoute(); fit(S.it.legs.flatMap(l => l.line)); live(); },
+  more, mode: d => { if (S.mode !== d.k) { S.mode = d.k; plan(); } }, anyMode: () => { S.mode = 'all'; plan(); },
+  sort: d => { S.sort = d.k; sortList(); render(); }, open: d => { S.it = S.list[d.i]; S.view = 'detail'; $('#sheet').scrollTop = 0; document.documentElement.style.removeProperty('--mh'); render(); drawRoute(); fit(S.it.legs.flatMap(l => l.line)); live(); },
   start, step, stop: () => { endNav(); S.view = 'detail'; render(); }, switch: () => { S.it = S.better; S.from = HERE; drawRoute(); start(); }, replan: () => { endNav(); S.from = HERE; S.view = 'results'; plan(); }
 };
 document.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b) A[b.dataset.a](b.dataset); });
 $('#locate').innerHTML = I('loc'); $('#locate').onclick = () => { S.denied = false; watch(); if (S.pos) map?.easeTo({ center: [S.pos[1], S.pos[0]], zoom: 15.5 }); else toast('מאתר את המיקום שלך'); };
 // Android back button: true = handled here
 window.onBack = () => { if (!$('#search').hidden) { A.closeSearch(); return true; } if (S.view === 'home') return false; if (S.view === 'nav') A.stop(); else if (S.view === 'done') A.home(); else A.back(); return true; };
+// Drag the handle to resize the panel; a tap toggles between half and full.
+{ const g = $('#grab'), root = document.documentElement, set = p => { root.style.setProperty('--mh', p + 'dvh'); size(); }; let y0 = null, h0, moved;
+  g.onpointerdown = e => { y0 = e.clientY; h0 = $('#panel').offsetHeight; moved = false; g.setPointerCapture(e.pointerId); $('#panel').style.transition = 'none'; };
+  g.onpointermove = e => { if (y0 == null) return; if (Math.abs(e.clientY - y0) > 6) moved = true; if (moved) set(Math.max(20, Math.min(88, (h0 + y0 - e.clientY) / innerHeight * 100))); };
+  g.onpointerup = g.onpointercancel = () => { if (y0 == null) return; y0 = null; $('#panel').style.transition = ''; const now = parseFloat(root.style.getPropertyValue('--mh')) || 60;
+    set(moved ? [26, 60, 86].sort((a, b) => Math.abs(a - now) - Math.abs(b - now))[0] : now > 70 ? 60 : 86); setTimeout(size, 260); };
+}
 addEventListener('resize', size); document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (S.view === 'nav') navigator.wakeLock?.request('screen').then(l => lock = l).catch(() => {}); live(); recheck(); } });
 setInterval(live, 45000); setInterval(() => recheck(), 30000); setInterval(() => {
   if (S.view === 'nav') return renderNav(); if (!['results', 'detail'].includes(S.view) || S.loading) return;
