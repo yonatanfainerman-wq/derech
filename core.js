@@ -163,3 +163,24 @@ export function fmtMin(ms) {
 }
 export const clock = t => new Date(t).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jerusalem' });
 export const routeRef = id => (/(\d+)$/.exec(id || '') || [])[1];
+
+// ---------- search ranking
+const words = s => String(s || '').toLowerCase().replace(/["'׳״]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(Boolean).map(w => ({ 'ת': 'תחנה', 'תחנת': 'תחנה', 'התחנה': 'תחנה', 'המרכזית': 'מרכזית' }[w] || w));
+// Stops are written "ת. מרכזית" and railway stations without the word "train", so such searches are run a second way too.
+export const altQuery = q => { const a = q.replace(/ה?תחנה\s+ה?מרכזית/, 'ת. מרכזית').replace(/^(תחנת\s+)?ה?רכבת\s+(?=\S)/, ''); return a !== q ? a : null; };
+const BIG = /bus_station|hospital|university|college|mall|airport|aerodrome|stadium|^place|shop_other|railway/, SMALL = /convenience|artwork|memorial|shelter|post_office|florist|parking|library|helipad|jewish/;
+export function rankPlaces(list, q, pos) {
+  const want = words(q), taxi = /מוניות/;
+  const score = (p, i) => {
+    const rail = p.modes?.includes('REGIONAL_RAIL'), name = words(p.name), all = [...name, ...words(p.city), ...(rail ? ['תחנה', 'רכבת'] : [])];
+    const hit = want.map(w => all.includes(w) ? 1 : all.some(x => x.startsWith(w)) ? .8 : all.some(x => w.length > 2 && x.includes(w)) ? .5 : 0), cover = hit.reduce((a, b) => a + b, 0) / (want.length || 1);
+    const extra = name.filter(x => !want.some(w => x.startsWith(w))).length;
+    let s = cover * 2 - extra * .03 - i * .005 + (cover === 1 && !extra && !p.street ? .3 : 0);
+    if (p.stop) s += rail ? .35 : p.modes?.length ? .1 + Math.min(.15, (p.importance || 0) * 300) : -.25;
+    if (/הורדה/.test(p.name)) s -= .15;
+    if (taxi.test(p.name) && !taxi.test(q)) s -= .6;
+    if (BIG.test(p.category || '')) s += .2; else if (SMALL.test(p.category || '')) s -= .15;
+    return pos ? s - Math.min(.2, dist(pos, [p.lat, p.lon]) / 1e6) : s;
+  };
+  return list.map((p, i) => [score(p, i), p]).sort((a, b) => b[0] - a[0]).map(x => x[1]);
+}
