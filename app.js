@@ -12,7 +12,7 @@ const P = {
 const I = n => `<svg viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
 const store = { get: (k, d) => { try { return JSON.parse(localStorage[k]) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage[k] = JSON.stringify(v); } catch {} } };
 
-const S = { view: 'home', pos: null, from: null, to: null, list: [], sort: 'fast', it: null, idx: 0, onboard: false, better: null, error: '', loading: false, warned: '' };
+const S = { view: 'home', pos: null, from: null, to: null, list: [], sort: 'fast', mode: 'all', it: null, idx: 0, onboard: false, better: null, error: '', loading: false, warned: '' };
 const HERE = { name: 'המיקום שלי', here: true };
 const origin = () => !S.from || S.from.here ? S.pos : [S.from.lat, S.from.lon];
 let toastT; function toast(m) { const t = $('#toast'); t.textContent = m; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 3500); }
@@ -77,7 +77,7 @@ function watch() {
     mark('me', S.pos, 'me');
     if (first && S.view === 'home') map?.jumpTo({ center: [S.pos[1], S.pos[0]], zoom: 14.5 });
     if (first && S.view === 'results' && !S.list.length && !S.loading) plan();
-    if (S.view === 'nav') { advance(); renderNav(); }
+    if (S.view === 'nav') { advance(); renderNav(); } else if (S.view === 'home') loadNear();
   }, e => { if (e.code === 1) { watching = false; S.denied = true; } if (S.view === 'results' && !S.pos) { S.error = 'loc'; S.loading = false; render(); } }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
 }
 const livePos = () => S.pos && Date.now() - S.posAt < 60e3 && S.acc < 150 ? S.pos : null;
@@ -118,11 +118,31 @@ function setDest(p) { S.to = p; S.from ||= HERE; S.view = 'results'; watch(); pl
 
 // ---------- routing
 let planN = 0;
-const planUrl = (a, b) => `${API}/v5/plan?` + new URLSearchParams({ fromPlace: a.join(), toPlace: b.join(), time: new Date().toISOString(), numItineraries: 6, maxPreTransitTime: 1500, maxPostTransitTime: 1500, language: 'he' });
-async function fetchPlans(a, b) {
-  const r = await getJSON(planUrl(a, b), 30000), now = Date.now();
+const hasRail = i => i.legs.some(l => C.kind(l) === 'rail');
+let stationsP; const stations = () => stationsP ||= getJSON(`${API}/v1/map/stops?` + new URLSearchParams({ min: '29.4,35.7', max: '33.4,34.2', modes: 'REGIONAL_RAIL', grouped: true, language: 'he' })).catch(e => { stationsP = null; throw e; });
+const planUrl = (a, b, extra = {}) => `${API}/v5/plan?` + new URLSearchParams({ fromPlace: a.join(), toPlace: b.join(), time: new Date().toISOString(), numItineraries: 6, maxPreTransitTime: 1500, maxPostTransitTime: 1500, language: 'he', ...extra });
+async function query(a, b, extra) {
+  const r = await getJSON(planUrl(a, b, extra), 30000), now = Date.now();
   return [...(r.direct || []).filter(d => d.duration < 5400), ...(r.itineraries || [])].filter(i => i.legs?.length).map(C.prep).filter(i => !i.legs.some(l => l.cancelled) && (!i.legs.some(C.isRide) || C.retime(i, now).leaveAt > now - 60e3));
 }
+const nearRail = async (p, n) => [...await stations()].map(s => ({ ...s, d: C.dist(p, [s.lat, s.lon]) })).sort((x, y) => x.d - y.d).slice(0, n);
+// The router keeps only a few journeys, so the search is run several ways and merged: anything goes, buses only,
+// and through the railway stations nearest each end (which finds bus + train combinations).
+async function fetchPlans(a, b) {
+  const mode = S.mode, jobs = [];
+  if (mode !== 'bus') jobs.push(query(a, b));
+  if (mode !== 'rail') jobs.push(query(a, b, { transitModes: 'BUS,COACH,TRAM,SUBWAY,FUNICULAR' }));
+  if (mode === 'rail' || mode === 'all' && C.dist(a, b) > 5000) jobs.push((async () => {
+    const wide = mode === 'rail', ids = new Set([...await nearRail(a, wide ? 3 : 2), ...await nearRail(b, wide ? 2 : 1)].map(s => s.stopId));
+    return (await Promise.allSettled([...ids].map(via => query(a, b, { via })))).flatMap(g => g.value || []);
+  })());
+  const got = await Promise.allSettled(jobs); if (got.every(g => g.status === 'rejected')) throw got[0].reason;
+  const all = C.merge(got.flatMap(g => g.value || []).filter(i => mode !== 'rail' || hasRail(i)), Date.now()), top = all.slice(0, 7);
+  // Always leave one train and one bus-only journey in view to compare, when they exist.
+  for (const want of [hasRail, i => !hasRail(i)]) { const x = all.find(want); if (x && !top.includes(x)) top.push(x); }
+  return top;
+}
+
 async function plan() {
   const n = ++planN; S.list = []; S.it = null; S.error = ''; S.loading = true; mark('veh', null); render();
   if (!origin()) { watch(); if (S.denied) { S.error = 'loc'; S.loading = false; render(); } return; }
@@ -135,6 +155,29 @@ function sortList() {
   // A journey whose connection breaks goes last, whatever the sort.
   S.list.sort((a, b) => (C.retime(a, now).missed >= 0) - (C.retime(b, now).missed >= 0) || key(a) - key(b));
 }
+
+// ---------- nearby stops
+let nearAt = null, nearList = [], boardStop = null;
+async function loadNear() {
+  if (!S.pos || nearAt && C.dist(nearAt, S.pos) < 150) return; const p = nearAt = S.pos;
+  try {
+    const dy = .0072, dx = .0085, [r, rail] = await Promise.all([getJSON(`${API}/v1/map/stops?` + new URLSearchParams({ min: `${p[0] - dy},${p[1] + dx}`, max: `${p[0] + dy},${p[1] - dx}`, grouped: true, language: 'he' })), nearRail(p, 1).catch(() => [])]);
+    const st = r.filter(s => !s.modes?.every(m => m === 'REGIONAL_RAIL')).map(s => ({ ...s, d: C.dist(p, [s.lat, s.lon]) })).sort((a, b) => a.d - b.d).slice(0, 4);
+    nearList = [...st, ...rail.filter(s => s.d < 15000)]; if (S.view === 'home') render();
+  } catch (e) { nearAt = null; console.warn('near', e.message); }
+}
+const stopKind = s => ['rail', 'tram', 'bus'].find(k => s.modes?.some(m => C.kind({ mode: m }) === k)) || 'bus';
+const stopRow = (s, i) => `<button class="row" data-a="board" data-i="${i}"><span class="badge ${stopKind(s)}">${I(stopKind(s))}</span><span><b class="cut">${esc(s.name)}</b><small>${stopKind(s) === 'rail' ? 'תחנת רכבת' : s.stopCode ? 'תחנה ' + esc(s.stopCode) : 'תחנה'}</small></span><em>${C.fmtDist(s.d)}</em></button>`;
+async function board(s) {
+  const first = boardStop !== s, el = $('#search'); boardStop = s;
+  if (first) { el.hidden = false; el.scrollTop = 0; el.innerHTML = `<div class="fields"><button class="icon" data-a="closeSearch" aria-label="חזרה">${I('back')}</button><div><b class="cut">${esc(s.name)}</b><small>${C.fmtDist(s.d)} ממך</small></div><button class="go ghost" data-a="toStop">ניווט</button></div><div id="brd"><div class="load"></div><div class="load"></div></div>`; }
+  try {
+    const now = Date.now(), r = await getJSON(`${API}/v5/stoptimes?` + new URLSearchParams({ stopId: s.stopId, n: 25, time: new Date(now).toISOString(), language: 'he' }), 15000); if (boardStop !== s) return;
+    const list = r.stopTimes.map(x => ({ ...x, t: C.T(x.place.departure || x.place.scheduledDeparture) })).filter(x => x.t > now - 30e3 && x.place.pickupType !== 'NOT_ALLOWED' && x.tripTo?.stopId !== x.place.stopId);
+    $('#brd').innerHTML = list.length ? list.map(x => `<div class="row">${chip(x)}<span><b class="cut">${esc(toward(x))}</b>${C.kind(x) === 'rail' ? `<small>רכבת ${esc(x.headsign)}${x.place.track ? `, רציף ${esc(x.place.track)}` : ''}</small>` : ''}${x.cancelled || x.tripCancelled ? '<span class="live late">בוטל</span>' : ''}</span><em><b>${C.fmtMin(x.t - now)}</b> ${C.clock(x.t)}</em></div>`).join('') + '<p class="empty"><small>זמני היציאה לפי לוח הזמנים</small></p>' : '<p class="empty">אין יציאות קרובות מהתחנה הזו.</p>';
+  } catch { if (boardStop === s && first) $('#brd').innerHTML = '<p class="empty">זמני היציאה לא זמינים כרגע.</p>'; }
+}
+setInterval(() => { if (boardStop && !document.hidden) board(boardStop); }, 30000);
 
 // ---------- live vehicles
 const trips = new Map(); let liveBusy = false;
@@ -239,21 +282,22 @@ function render() {
     const q = (k, t) => { const p = store.get(k); return `<button data-a="quick" data-k="${k}">${I(k)}<span><b>${t}</b><small class="cut">${p ? esc(p.name) : 'הוספת כתובת'}</small></span></button>`; };
     const rec = store.get('recent', []).slice(0, 3);
     const tip = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone && !store.get('tip');
-    sh.innerHTML = (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + (rec.length ? `<h2>אחרונים</h2>${rec.map((p, i) => row(p, i, 'clock').replace('"pick"', '"recent"')).join('')}` : '');
+    sh.innerHTML = (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + (rec.length ? `<h2>אחרונים</h2>${rec.map((p, i) => row(p, i, 'clock').replace('"pick"', '"recent"')).join('')}` : '') + (nearList.length ? `<h2>תחנות קרובות</h2>${nearList.map(stopRow).join('')}` : ''); loadNear();
   } else {
     top.innerHTML = `<div class="trip"><button data-a="back" aria-label="חזרה">${I('back')}</button><button class="pts" data-a="editFrom"><small class="cut">מ־${esc((S.from || HERE).name)}</small></button><button class="pts" data-a="search"><b class="cut">${esc(S.to?.name)}</b></button><button data-a="swap" aria-label="החלפת כיוון">${I('swap')}</button></div>`;
     if (S.view === 'done') sh.innerHTML = `<div class="empty"><b>הגעת ליעד</b>${esc(S.to.name)}<button class="go" data-a="home">סיום</button></div>`;
     else if (S.view === 'detail') sh.innerHTML = detail();
-    else if (S.loading) sh.innerHTML = `<b>${origin() ? 'מחפש את הדרך המהירה' : 'מאתר את המיקום שלך'}</b><div class="load"></div><div class="load"></div>`;
-    else if (S.error) { const [a, b, c, d] = { loc: ['אין גישה למיקום', 'אפשר לאשר מיקום בהגדרות הטלפון, או לבחור נקודת יציאה.', 'editFrom', 'בחירת נקודת יציאה'], net: ['לא הצלחנו לחשב מסלול', 'כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.', 'retry', 'ניסיון נוסף'], none: ['לא נמצאה דרך עכשיו', 'ייתכן שאין תחבורה ציבורית בשעה הזו.', 'retry', 'ניסיון נוסף'] }[S.error]; sh.innerHTML = `<div class="empty"><b>${a}</b>${b}<button class="go" data-a="${c}">${d}</button></div>`; }
-    else sh.innerHTML = `<div class="seg">${[['fast', 'הכי מהיר'], ['walk', 'פחות הליכה'], ['change', 'פחות החלפות']].map(([k, t]) => `<button data-a="sort" data-k="${k}" aria-pressed="${S.sort === k}">${t}</button>`).join('')}</div>` + S.list.map(card).join('');
+    else if (S.loading) sh.innerHTML = `${modes()}<b>${origin() ? 'מחפש את הדרך המהירה' : 'מאתר את המיקום שלך'}</b><div class="load"></div><div class="load"></div>`;
+    else if (S.error) { const [a, b, c, d] = { loc: ['אין גישה למיקום', 'אפשר לאשר מיקום בהגדרות הטלפון, או לבחור נקודת יציאה.', 'editFrom', 'בחירת נקודת יציאה'], net: ['לא הצלחנו לחשב מסלול', 'כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.', 'retry', 'ניסיון נוסף'], none: ['לא נמצאה דרך עכשיו', 'ייתכן שאין תחבורה ציבורית בשעה הזו.', 'retry', 'ניסיון נוסף'] }[S.error === 'none' && S.mode !== 'all' ? 'mode' : S.error] || [S.mode === 'rail' ? 'לא נמצאה נסיעה ברכבת' : 'לא נמצאה נסיעה באוטובוס', 'אפשר לבדוק דרכים אחרות להגיע.', 'anyMode', 'הצגת כל הדרכים']; sh.innerHTML = `${S.error === 'loc' ? '' : modes()}<div class="empty"><b>${a}</b>${b}<button class="go" data-a="${c}">${d}</button></div>`; }
+    else sh.innerHTML = `${modes()}<div class="seg sort">${[['fast', 'הכי מהיר'], ['walk', 'פחות הליכה'], ['change', 'פחות החלפות']].map(([k, t]) => `<button data-a="sort" data-k="${k}" aria-pressed="${S.sort === k}">${t}</button>`).join('')}</div>` + S.list.map(card).join('');
   }
   sh.querySelectorAll('details').forEach((d, i) => d.open = open[i]); sh.scrollTop = keep; size();
 }
+const modes = () => `<div class="seg mode">${[['all', 'הכול'], ['rail', 'רכבת'], ['bus', 'אוטובוס']].map(([k, t]) => `<button data-a="mode" data-k="${k}" aria-pressed="${S.mode === k}">${k === 'all' ? '' : I(k)}${t}</button>`).join('')}</div>`;
 const size = () => document.documentElement.style.setProperty('--h', $('#sheet').offsetHeight + 'px');
 function card(it, i) {
-  const now = Date.now(), r = C.retime(it, now), f = it.legs.find(C.isRide);
-  return `<button class="card" data-a="open" data-i="${i}"><span class="head">${r.missed >= 0 ? '<span class="big">לא ודאי</span>' : `<span class="big">${C.fmtMin(r.eta - now)}</span><span>הגעה <b>${C.clock(r.eta)}</b></span>`}</span>${strip(it)}
+  const now = Date.now(), r = C.retime(it, now), f = it.legs.find(C.isRide), tr = it.legs.find(l => C.kind(l) === 'rail');
+  return `<button class="card" data-a="open" data-i="${i}"><span class="head">${r.missed >= 0 ? '<span class="big">לא ודאי</span>' : `<span class="big">${C.fmtMin(r.eta - now)}</span><span>הגעה <b>${C.clock(r.eta)}</b></span>`}</span>${strip(it)}${tr ? `<small>רכבת מתחנת ${esc(name(tr.from))} ב־${C.clock(C.dep(tr))}, ירידה בתחנת ${esc(name(tr.to))}</small>` : ''}
   <span class="head">${r.missed >= 0 ? '<span class="live late">ההחלפה לא תספיק</span>' : f ? status(f) : '<span class="live plan">הליכה בלבד</span>'}<small>${f ? `יציאה ${r.leaveAt - now < 45e3 ? 'עכשיו' : 'בעוד ' + C.fmtMin(r.leaveAt - now)} · ` : ''}${C.fmtDist(C.totalMeters(it))}</small></span></button>`;
 }
 // A broken connection makes the arrival time meaningless, so none is shown.
@@ -296,14 +340,15 @@ function renderNav() {
 }
 
 // ---------- actions
-const goHome = () => { S.view = 'home'; S.it = null; S.to = null; S.from = null; S.list = []; planN++; mark('veh', null); drawRoute(); render(); };
+const goHome = () => { S.view = 'home'; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; planN++; mark('veh', null); drawRoute(); render(); };
 const endNav = () => { native('keepOn', false); lock?.release?.(); lock = null; mark('veh', null); };
 const A = {
   tip: () => { store.set('tip', 1); render(); },
-  search: () => openSearch('to'), editFrom: () => openSearch('from'), closeSearch: () => $('#search').hidden = true, pick: d => pick(found[d.i]),
+  search: () => openSearch('to'), editFrom: () => openSearch('from'), closeSearch: () => { boardStop = null; $('#search').hidden = true; }, board: d => board(nearList[d.i]), toStop: () => { const s = boardStop; A.closeSearch(); setDest({ name: s.name, sub: 'תחנה', lat: s.lat, lon: s.lon, stop: true }); }, pick: d => pick(found[d.i]),
   recent: d => setDest(store.get('recent', [])[d.i]), quick: d => { const p = store.get(d.k); p ? setDest(p) : openSearch('to', d.k); },
   back: () => { if (S.view === 'detail') { S.view = 'results'; render(); } else goHome(); }, home: () => { endNav(); goHome(); }, retry: () => { S.denied = false; plan(); },
   swap: () => { const f = S.from || HERE, here = f.here && S.pos ? { name: 'המיקום שיצאתי ממנו', lat: S.pos[0], lon: S.pos[1] } : f; if (here.here) return toast('עוד לא נמצא המיקום שלך'); [S.from, S.to] = [S.to, here]; S.view = 'results'; plan(); },
+  mode: d => { if (S.mode !== d.k) { S.mode = d.k; plan(); } }, anyMode: () => { S.mode = 'all'; plan(); },
   sort: d => { S.sort = d.k; sortList(); render(); }, open: d => { S.it = S.list[d.i]; S.view = 'detail'; $('#sheet').scrollTop = 0; render(); drawRoute(); fit(S.it.legs.flatMap(l => l.line)); live(); },
   start, step, stop: () => { endNav(); S.view = 'detail'; render(); }, switch: () => { S.it = S.better; S.from = HERE; drawRoute(); start(); }, replan: () => { endNav(); S.from = HERE; S.view = 'results'; plan(); }
 };

@@ -131,6 +131,19 @@ export function stopsLeft(leg, pos) {
 }
 export const walkMeters = it => it.legs.filter(l => !isRide(l)).reduce((s, l) => s + l.meters, 0);
 export const totalMeters = it => it.legs.reduce((s, l) => s + l.meters, 0);
+// Join several searches: drop repeats, then journeys that another one beats on every count. Best arrival first.
+export function merge(list, now) {
+  const seen = new Set(), x = [];
+  for (const it of list) {
+    const rides = it.legs.filter(isRide), k = rides.map(l => l.tripId + '@' + l.from.name).join('|') || 'walk'; if (seen.has(k)) continue; seen.add(k);
+    const r = retime(it, now); x.push({ it, eta: r.eta, leave: r.leaveAt, n: rides.length, walk: walkMeters(it) });
+  }
+  x.sort((a, b) => a.eta - b.eta || a.n - b.n || b.leave - a.leave);
+  // Far slower than the best is noise, not an option.
+  const limit = x.length ? now + (x[0].eta - now) * 1.5 + 15 * 60e3 : 0;
+  return x.filter((a, i) => a.eta <= limit && !x.some((b, j) => j !== i && b.eta <= a.eta && b.leave >= a.leave && b.n <= a.n && b.walk <= a.walk + 100 &&
+    (b.eta < a.eta || b.leave > a.leave || b.n < a.n || j < i))).map(a => a.it);
+}
 export const fmtDist = m => m < 1000 ? `${Math.max(10, Math.round(m / 10) * 10)} מ׳` : `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} ק״מ`;
 export function fmtMin(ms) {
   const m = Math.max(0, Math.round(ms / 60e3)); if (m < 1) return 'עכשיו'; if (m < 60) return `${m} דק׳`;
