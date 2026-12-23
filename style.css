@@ -76,6 +76,8 @@ small{font-size:13.5px;color:var(--dim)}h2{font-size:15px;font-weight:500;color:
 .note{display:flex;align-items:center;gap:10px;background:var(--soft);border-radius:14px;padding:4px 14px;margin:10px 0;font-size:14.5px}.note span{flex:1}.note button{min-height:44px;font-weight:600;color:var(--rail);font-size:14.5px}
 .intro{background:var(--soft);border-radius:16px;padding:12px 14px}.intro small{font-size:15px}
 #ask{margin:auto;border:0;border-radius:22px;padding:22px;width:min(360px,100vw - 40px);background:var(--bg);color:var(--ink);box-shadow:var(--sh)}#ask::backdrop{background:#0f1a2466}#ask h2{font-size:20px;font-weight:600;color:var(--ink);margin:0 0 6px}#ask p{color:var(--dim);margin-bottom:18px}
+.src{color:var(--dim);font-size:13.5px;line-height:1.5;margin-top:18px}.src a{color:var(--rail);display:inline-block;padding:4px 0}.aim{color:var(--late);margin-top:-22px;filter:drop-shadow(0 2px 3px #0006)}.aim svg{width:46px;height:46px;stroke-width:2.2;fill:var(--bg)}
+#panel.adjust p{margin:4px 0 14px}
 /* Wide window: one column beside the map, the same for every screen. Keep the condition in step with app.js. */
 @media(min-width:840px),(min-width:600px) and (max-height:560px){:root{--w:min(440px,48vw)}
 #top,#panel,#search{left:auto;right:16px;width:var(--w);margin:0}#top{top:16px}

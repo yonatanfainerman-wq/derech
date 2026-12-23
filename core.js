@@ -41,7 +41,13 @@ export function prepLeg(l) {
   const meters = l.distance || cum[cum.length - 1];
   return { ...l, line, cum, meters, delay: 0, live: null };
 }
-export const prep = it => ({ ...it, legs: it.legs.map(prepLeg) });
+// The feed gives most changes a flat 2 minutes, even across 500 metres. Time them by their real length instead,
+// with 2 minutes for a change inside one station, so that a change nobody could walk is recognised as missed.
+const PACE = 1.2; // metres per second
+export function prep(it) {
+  const legs = it.legs.map(prepLeg), rides = legs.map(isRide), first = rides.indexOf(true), last = rides.lastIndexOf(true);
+  return { ...it, legs: legs.map((l, i) => rides[i] || i < first || i > last ? l : { ...l, duration: l.meters < 30 ? 120 : Math.max(60, Math.round(l.meters / PACE)) }) };
+}
 
 // Place every stop of a full trip along its line. Stops are ordered, so each search starts at the previous one.
 export function prepTrip(trip) {
@@ -64,6 +70,7 @@ export function prepTrip(trip) {
 }
 // Compare where the vehicle is with where the timetable says it should be.
 // The public feed runs about 15 minutes behind, so positions are aged, never treated as current.
+export const FRESH = 5 * 60e3;
 export const MAX_AGE = 25 * 60e3;
 export function vehicleDelay(trip, v) {
   const at = T(v.recorded_at_time);
@@ -106,6 +113,8 @@ export function retime(it, now, idx = 0, walkLeft = null, onboard = false) {
     const w = legs.slice(0, firstRide).reduce((s, l) => s + l.duration * 1000, 0);
     t = dep(legs[firstRide]) - w;
   }
+  // A vehicle last seen late a while ago may have caught up, so nobody is told to leave later because of it.
+  const l0 = legs[firstRide]; if (idx === 0 && walkLeft == null && l0?.live && now - l0.live.at > FRESH) t -= Math.max(0, dep(l0) - T(l0.scheduledStartTime || l0.startTime));
   const leaveAt = t;
   for (let i = idx; i < legs.length; i++) {
     const l = legs[i];
@@ -120,6 +129,12 @@ export function retime(it, now, idx = 0, walkLeft = null, onboard = false) {
     }
   }
   return { times, eta: t, missed, leaveAt };
+}
+// The shortest spare time (ms) at any change, after the walk. Infinity when there is nothing to change.
+export function spare(it, now) {
+  let end = null, walk = 0, min = Infinity;
+  for (const l of it.legs) { if (!isRide(l)) { walk += l.duration * 1000; continue; } if (end != null) min = Math.min(min, dep(l) - end - walk); end = arr(l); walk = 0; }
+  return min;
 }
 export function progress(leg, pos) {
   if (!pos) return null;
@@ -136,7 +151,7 @@ export const totalMeters = it => it.legs.reduce((s, l) => s + l.meters, 0);
 // Glue the latest way of reaching a station in time to a journey that starts there.
 export function join(ways, onward, station) {
   const k = onward.legs.findIndex(isRide), start = dep(onward.legs[k]);
-  const way = ways.filter(w => T(w.endTime) <= start - 60e3).sort((x, y) => T(y.startTime) - T(x.startTime))[0]; if (!way) return null;
+  const way = ways.filter(w => T(w.endTime) <= start - 120e3 && retime(w, 0).missed < 0).sort((x, y) => T(y.startTime) - T(x.startTime))[0]; if (!way) return null;
   const legs = way.legs.map((l, i) => i === way.legs.length - 1 ? { ...l, to: { ...l.to, name: station } } : l);
   return { ...onward, startTime: way.startTime, legs: [...legs, ...onward.legs.slice(k)] };
 }
@@ -146,7 +161,7 @@ export function merge(list, now, arriveBy = false) {
   const seen = new Set(), x = [];
   for (const it of list) {
     const k = keyOf(it); if (seen.has(k)) continue; seen.add(k);
-    const r = retime(it, now); x.push({ it, eta: r.eta, leave: r.leaveAt, n: it.legs.filter(isRide).length, walk: walkMeters(it) });
+    const r = retime(it, now); if (r.missed >= 0) continue; x.push({ it, eta: r.eta, leave: r.leaveAt, n: it.legs.filter(isRide).length, walk: walkMeters(it) });
   }
   x.sort(arriveBy ? (a, b) => b.leave - a.leave || a.n - b.n : (a, b) => a.eta - b.eta || a.n - b.n || b.leave - a.leave);
   const beaten = (a, i) => x.some((b, j) => j !== i && b.eta <= a.eta && b.leave >= a.leave && b.n <= a.n && b.walk <= a.walk + 100 &&
@@ -178,7 +193,7 @@ export function placeHouse(list, q) {
   const top = Math.max(0, ...list.map(p => fits(p) || 0)), good = list.filter(p => top && fits(p) === top);
   if (good.some(p => parseInt(p.house) === h.n)) return list;
   const by = new Map(); for (const p of good) { const k = p.road + '|' + p.city, d = p.house ? Math.abs(parseInt(p.house) - h.n) : 12.5, o = by.get(k); if (!o || d < o.d) by.set(k, { p, d }); }
-  const near = [...by.values()].map(({ p, d }) => ({ ...p, name: `${p.road} ${h.n}`, sub: [p.house ? (d > 12 ? `המספר הקרוב ביותר שנמצא: ${p.house}` : `מיקום משוער, ליד מספר ${p.house}`) : 'מיקום משוער: הרחוב בלי מספר הבית', p.city].filter(Boolean).join(', ') }));
+  const near = [...by.values()].map(({ p, d }) => ({ ...p, name: `${p.road} ${h.n}`, approx: true, sub: [p.house ? (d > 12 ? `המספר הקרוב ביותר שנמצא: ${p.house}` : `מיקום משוער, ליד מספר ${p.house}`) : 'מיקום משוער: הרחוב בלי מספר הבית', p.city].filter(Boolean).join(', ') }));
   return [...near, ...list.filter(p => !good.includes(p))];
 }
 const BIG = /bus_station|hospital|university|college|mall|airport|aerodrome|stadium|^place|shop_other|railway/, SMALL = /convenience|artwork|memorial|shelter|post_office|florist|parking|library|helipad|jewish/;
