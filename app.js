@@ -38,7 +38,7 @@ async function getJSON(url, ms, signal) {
   catch (e) { if (signal?.aborted || e.name === 'AbortError' || /HTTP 4(?!29)/.test(e.message) || url.startsWith(STRIDE)) throw e; await new Promise(r => setTimeout(r, 1200)); if (signal?.aborted) throw e; return getOnce(url, ms, signal); }
 }
 async function getOnce(url, ms = 20000, signal) {
-  const c = new AbortController(), t = setTimeout(() => c.abort(), ms); signal?.addEventListener('abort', () => c.abort());
+  const c = new AbortController(), t = setTimeout(() => c.abort(), ms); signal?.addEventListener('abort', () => c.abort()); if (signal?.aborted) c.abort();
   try { const r = await fetch(url, { signal: c.signal }); if (!r.ok) throw Error('HTTP ' + r.status); return await r.json(); } finally { clearTimeout(t); }
 }
 
@@ -90,6 +90,7 @@ function mark(id, ll, cls, html = '') {
 }
 const color = k => getComputedStyle(document.documentElement).getPropertyValue('--' + k).trim();
 function drawRoute() {
+  markEnds();
   if (!mapReady) return; const legs = S.it?.legs || [];
   const data = { type: 'FeatureCollection', features: legs.map(l => ({ type: 'Feature', properties: { k: C.kind(l), c: color(C.kind(l)) }, geometry: { type: 'LineString', coordinates: l.line.map(p => [p[1], p[0]]) } })) };
   if (map.getSource('r')) map.getSource('r').setData(data); else {
@@ -98,8 +99,9 @@ function drawRoute() {
     map.addLayer({ id: 'r1', type: 'line', source: 'r', filter: ['!=', 'k', 'walk'], layout, paint: { 'line-color': ['get', 'c'], 'line-width': 6 } });
     map.addLayer({ id: 'r2', type: 'line', source: 'r', filter: ['==', 'k', 'walk'], layout, paint: { 'line-color': ['get', 'c'], 'line-width': 5, 'line-dasharray': [0, 1.8] } });
   }
-  mark('dest', S.to && S.view !== 'home' ? [S.to.lat, S.to.lon] : null, 'pin');
 }
+// The chosen ends of the journey, shown even before there is a route or a map style.
+function markEnds() { const on = S.view !== 'home', at = p => on && p?.lat ? [p.lat, p.lon] : null; mark('dest', at(S.to), 'pin'); mark('orig', at(S.from), 'org'); }
 // Shows all the points in the part of the map that no panel covers.
 let fitted = null;
 // Home: the surroundings of the person, in the middle of the part of the map that shows.
@@ -197,9 +199,12 @@ function showSearch(e) {
   el.innerHTML = `<div class="fields"><button class="icon" data-a="back" aria-label="חזרה">${I('back')}</button><div><label for="q">${title}</label><input id="q" type="search" enterkeyhint="search" autocomplete="off" placeholder="תחנה, רחוב ועיר או שם מקום"></div></div><div id="res" aria-live="polite"></div>`;
   $('#q').value = e.q; $('#q').oninput = typed; showFound(e);
 }
-// Distances are from the person, or from the chosen starting point when the location is unknown.
-const refPos = () => S.pos || (S.from && !S.from.here ? [S.from.lat, S.from.lon] : null);
-const row = (p, i, icon = 'pin', a = 'pick') => `<button class="row" data-a="${a}" data-i="${i}">${I(icon)}<span><b class="cut">${esc(p.name)}</b>${p.sub ? `<small class="cut">${esc(p.sub)}</small>` : ''}</span>${refPos() && p.lat ? `<em>${C.fmtDist(C.dist(refPos(), [p.lat, p.lon]))}</em>` : ''}</button>`;
+// Distances are from the person or, when the location is unknown, from the other end of the journey. The text says which.
+function refPos() {
+  if (S.pos) return { at: S.pos, text: 'מהמיקום שלך' }; const from = cur().v === 'search' && cur().f === 'from', o = from ? S.to : S.from;
+  return o?.lat && !cur().as ? { at: [o.lat, o.lon], text: from ? 'מהיעד' : 'מהמוצא' } : null;
+}
+const row = (p, i, icon = 'pin', a = 'pick') => { const r = p.lat && refPos(); return `<button class="row" data-a="${a}" data-i="${i}">${I(icon)}<span><b class="cut">${esc(p.name)}</b>${p.sub ? `<small class="cut">${esc(p.sub)}</small>` : ''}</span>${r ? `<em class="far">${C.fmtDist(C.dist(r.at, [p.lat, p.lon]))}<small>${r.text}</small></em>` : ''}</button>`; };
 // Recent destinations and recent starting points are two separate lists.
 const TITLE = { recent: 'יעדים אחרונים', recentFrom: 'נקודות מוצא אחרונות', favs: 'מועדפים' };
 const recents = (key, max, a) => { const l = store.get(key, []); return l.length ? `<div class="hrow"><h2>${TITLE[key]}</h2><button data-a="wipe" data-k="${key}">ניקוי הכול</button></div>${l.slice(0, max).map((p, i) => `<div class="pair">${row(p, i, key === 'favs' ? 'star' : 'clock', a)}<button class="icon" data-a="forget" data-k="${key}" data-i="${i}" aria-label="מחיקת ${esc(p.name)} מהרשימה">${I('x')}</button></div>`).join('')}` : ''; };
@@ -231,7 +236,7 @@ async function esri(q, signal) {
   return r.candidates.filter(c => c.score >= 80 && /^(PointAddress|Subaddress|StreetAddress|StreetAddressExt|StreetName)$/.test(c.attributes.Addr_type) && c.attributes.StName).map(({ attributes: a, location: l }) => ({ type: 'ADDRESS', name: `${a.StName} ${a.AddNum || ''}`.trim(), street: a.StName, houseNumber: a.AddNum || '', lat: l.y, lon: l.x, areas: a.City ? [{ name: a.City, default: true }] : [], src: 'esri' }));
 }
 const toPlaces = list => list.filter(m => m.lat > 29 && m.lat < 33.6 && m.lon > 34 && m.lon < 36).map(m => {
-  const areas = m.areas || [], city = (areas.find(a => a.default) || areas.find(a => a.adminLevel === 8) || areas.at(-1))?.name || '', addr = [m.street, m.houseNumber].filter(Boolean).join(' '), stop = m.type === 'STOP', kind = stop ? stopKind(m) : 'pin', street = m.type === 'ADDRESS', nm = m.name || addr;
+  const areas = m.areas || [], city = C.fullTown((areas.find(a => a.default) || areas.find(a => a.adminLevel === 8) || areas.at(-1))?.name), addr = [m.street, m.houseNumber].filter(Boolean).join(' '), stop = m.type === 'STOP', kind = stop ? stopKind(m) : 'pin', street = m.type === 'ADDRESS', nm = m.name || addr;
   return { name: street && city ? `${nm}, ${city}` : nm, sub: street ? (m.houseNumber ? 'כתובת' : 'רחוב') : [stop ? (kind === 'rail' ? 'תחנת רכבת' : /מוניות/.test(m.name) ? 'תחנת מוניות' : 'תחנה') : m.name !== addr ? addr : '', city].filter(Boolean).join(', '), lat: m.lat, lon: m.lon, stop, kind, city, street, road: m.street || m.name, house: m.houseNumber, modes: m.modes, category: m.category, importance: m.importance, src: m.src };
 });
 const savable = p => p.src ? { name: p.name, sub: p.sub, src: p.src, approx: p.approx } : p;
@@ -257,7 +262,7 @@ async function geocode(e) {
   }
   if (ctl.signal.aborted || e !== cur()) return;
   const seen = new Set(), all = toPlaces(got.flatMap(g => g.value || [])).filter(p => { const k = p.name + p.sub; return !seen.has(k) && seen.add(k); });
-  e.found = C.rankPlaces(C.sameTown(C.placeHouse(all, ask), ask), ask, refPos()).slice(0, 12); e.near = !!house && e.found.length > 0 && !C.covers(e.found, ask); e.state = 'done'; showFound(e);
+  e.found = C.rankPlaces(C.sameTown(C.placeHouse(all, ask), ask), ask, refPos()?.at).slice(0, 12); e.near = !!house && e.found.length > 0 && !C.covers(e.found, ask); e.state = 'done'; showFound(e);
 }
 function pick(p) {
   const { f, as } = cur(); p = p.here ? HERE : { name: p.name, sub: p.sub, lat: p.lat, lon: p.lon, stop: p.stop, approx: p.approx, src: p.src };
@@ -272,8 +277,8 @@ let planN = 0;
 const hasRail = i => i.legs.some(l => C.kind(l) === 'rail');
 let stationsP; const stations = () => stationsP ||= getJSON(`${API}/v1/map/stops?` + new URLSearchParams({ min: '29.4,35.7', max: '33.4,34.2', modes: 'REGIONAL_RAIL', grouped: true, language: 'he' })).catch(e => { stationsP = null; throw e; });
 const planUrl = (a, b, extra = {}) => `${API}/v5/plan?` + new URLSearchParams({ fromPlace: a.join(), toPlace: b.join(), time: new Date().toISOString(), numItineraries: 8, maxPreTransitTime: 1500, maxPostTransitTime: 1500, language: 'he', ...extra });
-async function query(a, b, extra) {
-  const r = await getJSON(planUrl(a, b, extra), 30000), now = Date.now();
+async function query(a, b, extra, signal) {
+  const r = await getJSON(planUrl(a, b, extra), 15000, signal), now = Date.now();
   return [...(r.direct || []).filter(d => d.duration < 5400), ...(r.itineraries || [])].filter(i => i.legs?.length).map(C.prep).filter(i => !i.legs.some(C.isCancelled) && (!i.legs.some(C.isRide) || wantKey || C.retime(i, now).leaveAt > now - 60e3));
 }
 const nearRail = async (p, n) => [...await stations()].map(s => ({ ...s, d: C.dist(p, [s.lat, s.lon]) })).sort((x, y) => x.d - y.d).slice(0, n);
@@ -281,35 +286,40 @@ const nearRail = async (p, n) => [...await stations()].map(s => ({ ...s, d: C.di
 // and through the railway stations nearest each end (which finds bus + train combinations).
 // The router misses some walks between a bus stop and a railway station, and with them whole journeys. So plan each
 // half ourselves: trains onward from the nearby stations, then the latest way to be on the platform in time.
-async function viaStations(a, b, when) {
+async function viaStations(a, b, when, signal) {
   const near = (await nearRail(a, 4)).filter(s => s.d < 12000 && s.d < C.dist(a, b) / 2), arrive = when.type === 'arr', now = Date.now();
   const time = when.type === 'now' ? {} : { time: new Date(when.t).toISOString(), arriveBy: arrive };
-  const onward = (await Promise.allSettled(near.map(async s => (await query([s.stopId], b, time)).filter(i => C.kind(i.legs.find(C.isRide) || i.legs[0]) === 'rail').map(it => ({ s, it, start: C.dep(it.legs.find(C.isRide)), eta: C.T(it.endTime) }))))).flatMap(r => r.value || []);
+  const onward = (await Promise.allSettled(near.map(async s => (await query([s.stopId], b, time, signal)).filter(i => C.kind(i.legs.find(C.isRide) || i.legs[0]) === 'rail').map(it => ({ s, it, start: C.dep(it.legs.find(C.isRide)), eta: C.T(it.endTime) }))))).flatMap(r => r.value || []);
   // One look per train: the same train can be caught at several stations, so keep them all but only for the best few arrivals.
   onward.sort((x, y) => arrive ? y.start - x.start : x.eta - y.eta || y.start - x.start);
   const reachable = onward.filter(o => arrive || o.start - Math.max(now, when.t || 0) > o.s.d / 8000 * 3600e3 / 3);
   return (await Promise.allSettled(reachable.slice(0, 8).map(async o => {
-    const to = await query(a, [o.s.lat, o.s.lon], { time: new Date(o.start - 120e3).toISOString(), arriveBy: true, numItineraries: 3 });
+    const to = await query(a, [o.s.lat, o.s.lon], { time: new Date(o.start - 120e3).toISOString(), arriveBy: true, numItineraries: 3 }, signal);
     return C.join(to.filter(i => C.retime(i, now).leaveAt > now - 60e3), o.it, o.s.name);
   }))).map(r => r.value).filter(Boolean);
 }
-async function fetchPlans(a, b, when = { type: 'now' }) {
+const LIMIT = 20e3, SLOW = 7e3, FIRST = 2500; // the longest a search may take, when to say it is slow, and when to show what is already found
+async function fetchPlans(a, b, when = { type: 'now' }, signal, onPart) {
   const mode = S.mode, jobs = [], t = when.type === 'now' ? {} : { time: new Date(when.t).toISOString(), arriveBy: when.type === 'arr' };
   // Twice: as is, and with spare time at every change, since the plain search favours changes too tight to make.
-  if (mode !== 'bus') jobs.push(query(a, b, t), query(a, b, { ...t, additionalTransferTime: 3 }));
-  if (mode !== 'rail') jobs.push(query(a, b, { ...t, additionalTransferTime: mode === 'bus' ? 0 : 2, transitModes: 'BUS,COACH,TRAM,SUBWAY,FUNICULAR' }));
+  if (mode !== 'bus') jobs.push(query(a, b, t, signal), query(a, b, { ...t, additionalTransferTime: 3 }, signal));
+  if (mode !== 'rail') jobs.push(query(a, b, { ...t, additionalTransferTime: mode === 'bus' ? 0 : 2, transitModes: 'BUS,COACH,TRAM,SUBWAY,FUNICULAR' }, signal));
   if (mode === 'rail' || mode === 'all' && C.dist(a, b) > 5000) jobs.push((async () => {
-    const [last] = await nearRail(b, 1), [thru, joined] = await Promise.allSettled([query(a, b, { ...t, via: last.stopId }), viaStations(a, b, when)]);
+    const [last] = await nearRail(b, 1), [thru, joined] = await Promise.allSettled([query(a, b, { ...t, via: last.stopId }, signal), viaStations(a, b, when, signal)]);
     if (thru.status === 'rejected' && !joined.value?.length) throw thru.reason; // so that a failed search is not taken for an empty one
     return [...thru.value || [], ...joined.value || []];
   })());
-  const got = await Promise.allSettled(jobs); if (got.every(g => g.status === 'rejected')) throw got[0].reason;
-  const { best, rest } = C.merge(got.flatMap(g => g.value || []).filter(i => mode !== 'rail' || hasRail(i)), Date.now(), when.type === 'arr');
-  if (!best.length) { const bad = got.find(g => g.status === 'rejected'); if (bad) throw bad.reason; }
-  const top = best.slice(0, 8);
-  // Always leave one train and one bus-only journey in view to compare, when they exist.
-  for (const want of [hasRail, i => !hasRail(i)]) { const x = [...best, ...rest].find(want); if (x && !top.includes(x)) top.push(x); }
-  return { top, rest: [...best, ...rest].filter(i => !top.includes(i)) };
+  const got = [], build = () => {
+    const { best, rest } = C.merge(got.flatMap(g => g.value || []).filter(i => mode !== 'rail' || hasRail(i)), Date.now(), when.type === 'arr'), top = best.slice(0, 8);
+    // Always leave one train and one bus-only journey in view to compare, when they exist.
+    for (const want of [hasRail, i => !hasRail(i)]) { const x = [...best, ...rest].find(want); if (x && !top.includes(x)) top.push(x); }
+    return { top, rest: [...best, ...rest].filter(i => !top.includes(i)) };
+  };
+  // Whatever has arrived is passed on at once, and one slow search never holds back the others for long.
+  await Promise.race([Promise.all(jobs.map(j => j.then(value => { got.push({ value }); onPart?.(build()); }, bad => got.push({ bad })))), new Promise(r => setTimeout(r, LIMIT))]);
+  const r = build(), bad = got.find(g => g.bad)?.bad;
+  if (!r.top.length && (bad || got.length < jobs.length)) throw !bad || got.some(g => g.bad?.name === 'AbortError') ? Error('slow') : bad;
+  return r;
 }
 // "More": first what was already found but held back, then later departures.
 async function more() {
@@ -323,25 +333,42 @@ async function more() {
   S.list.push(...S.pool.splice(0, 6)); sortList(); render(); snap(); live();
 }
 
+let planCtl;
 async function plan() {
-  S.going = null; S.needPos = false; if (cur().v === 'results') sync();
-  const n = ++planN; S.list = []; S.pool = []; S.busy = false; S.it = null; S.error = ''; S.loading = true; mark('veh', null); render();
+  S.going = null; S.needPos = false; if (cur().v === 'results') sync(); planCtl?.abort(); const ctl = planCtl = new AbortController();
+  const n = ++planN, t0 = Date.now(); S.list = []; S.pool = []; S.busy = S.searching = S.slow = S.reordered = false; S.it = null; S.error = ''; S.loading = true; mark('veh', null); render();
+  // The map goes to the chosen place right away, before there is a route or even a starting point.
+  drawRoute(); fit([[S.to.lat, S.to.lon], ...(origin() ? [origin()] : [])], 15);
   if (!origin()) { S.needPos = true; watch(); if (S.denied) { S.error = 'loc'; S.loading = false; render(); } return; }
-  try { const r = await fetchPlans(origin(), [S.to.lat, S.to.lon], S.when); if (n !== planN) return; S.list = r.top; S.pool = r.rest; if (!S.list.length) S.error = 'none'; }
-  catch (e) { console.warn(e); if (n !== planN) return; S.error = 'net'; }
-  S.loading = false; sortList(); S.it = S.list[0] || null;
+  const put = r => { // keeps the journeys already on screen, with what is known about them
+    const have = new Map([...S.list, ...S.pool, ...(S.it ? [S.it] : [])].map(i => [C.keyOf(i), i])), same = i => have.get(C.keyOf(i)) || i;
+    S.list = r.top.map(same); S.pool = r.rest.map(same); S.loading = false; sortList(); if (['detail', 'nav'].includes(S.view)) return;
+    if (S.it !== S.list[0]) { S.it = S.list[0] || null; drawRoute(); if (S.it) fit(S.it.legs.flatMap(x => x.line)); }
+  };
+  let early, last; const slow = setTimeout(() => { if (n === planN && S.loading) { S.slow = true; render(); } }, SLOW);
+  const part = r => { if (n !== planN || wantKey || !r.top.length) return; last = r; early ||= setTimeout(() => { early = null; if (n !== planN) return; S.searching = true; put(last); render(); }, Math.max(0, t0 + FIRST - Date.now())); };
+  try {
+    const r = await fetchPlans(origin(), [S.to.lat, S.to.lon], S.when, ctl.signal, part); clearTimeout(early); if (n !== planN) return;
+    const was = S.list[0]; put(r); if (!S.list.length) S.error = 'none'; if (was && S.view === 'results' && S.list[0] !== was) toast('נמצא מסלול מתאים יותר, והוא עכשיו ראשון');
+  } catch (e) { clearTimeout(early); if (n !== planN) return; console.warn(e); if (!S.list.length) S.error = e.message === 'slow' ? 'slow' : 'net'; }
+  finally { clearTimeout(slow); ctl.abort(); if (n === planN) S.loading = S.searching = false; }
   if (wantKey) {
     const hit = [...S.list, ...S.pool].find(i => C.shortKey(i) === wantKey), over = !hit && S.when.t < Date.now(); wantKey = null;
     if (hit) { if (!S.list.includes(hit)) S.list.unshift(hit); S.it = hit; attach(); enter('detail'); }
     else { toast('המסלול מהקישור כבר לא זמין. אלה האפשרויות הקרובות.'); if (over) { S.when = { type: 'now' }; return plan(); } }
   }
-  render(); drawRoute(); if (S.it) fit(S.it.legs.flatMap(x => x.line)); snap(); live();
+  render(); if (!['detail', 'nav'].includes(S.view)) { drawRoute(); if (S.it) fit(S.it.legs.flatMap(x => x.line)); } snap(); live();
 }
+const mins = ms => Math.round(ms / 60e3);
+// Times are compared as shown, in minutes. Equal ones: the later departure first, then fewer changes.
 function sortList() {
-  const now = Date.now(), key = { fast: i => S.when.type === 'arr' ? -C.retime(i, now).leaveAt : C.retime(i, now).eta, short: i => C.retime(i, now).eta - C.retime(i, now).leaveAt, walk: C.walkMeters, change: i => i.legs.filter(C.isRide).length * 1e9 + C.retime(i, now).eta - now }[S.sort];
+  const now = Date.now(), T = new Map(S.list.map(i => [i, C.retime(i, now)])), eta = i => mins(T.get(i).eta), out = i => mins(T.get(i).leaveAt), rides = i => i.legs.filter(C.isRide).length;
+  const key = { fast: S.when.type === 'arr' ? i => -out(i) : eta, short: i => eta(i) - out(i), walk: C.walkMeters, change: rides }[S.sort];
   // A journey whose connection breaks goes last, whatever the sort.
-  S.list.sort((a, b) => (C.retime(a, now).missed >= 0) - (C.retime(b, now).missed >= 0) || key(a) - key(b));
+  S.list.sort((a, b) => (T.get(a).missed >= 0) - (T.get(b).missed >= 0) || key(a) - key(b) || eta(a) - eta(b) || out(b) - out(a) || rides(a) - rides(b));
 }
+// After live data: if the order changes, the list says so.
+function resort() { if (S.view !== 'results') return; const was = S.list.slice(); sortList(); if (S.list.some((x, i) => x !== was[i])) S.reordered = true; }
 
 // ---------- nearby stops
 let nearAt = null, nearList = [], boardStop = null;
@@ -383,7 +410,7 @@ async function live() {
       const q = C.kind(l) === 'rail' && /^\d+$/.test(l.headsign || '') ? `siri_routes__operator_ref=2&siri_ride__vehicle_ref=${l.headsign}` : C.routeRef(l.routeId) && `siri_routes__line_ref=${C.routeRef(l.routeId)}`;
       if (q) (groups[q] ||= []).push(l);
     }
-    for (const ls of Object.values(groups).slice(0, 8)) for (const l of ls) { l.checking ??= Date.now(); if (l.failed) { l.failed = false; l.checking = Date.now(); } }
+    for (const ls of Object.values(groups).slice(0, 8)) for (const l of ls) l.checking ??= Date.now(); // said once per ride; later checks are quiet
     render(); setTimeout(() => ['results', 'detail', 'nav'].includes(S.view) && render(), CHECK + 100); const jobs = Object.entries(groups).slice(0, 8), work = async ([ref, ls]) => {
       try {
         const rows = await getJSON(`${STRIDE}/siri_vehicle_locations/list?` + ref + '&' + new URLSearchParams({ recorded_at_time_from: new Date(now - C.MAX_AGE).toISOString(), recorded_at_time_to: new Date(now + 60e3).toISOString(), order_by: 'recorded_at_time desc', limit: 200 }), 40000, run.signal);
@@ -392,7 +419,7 @@ async function live() {
           const v = C.pickVehicle(rows, trip.stops[0].t), d = v && C.vehicleDelay(trip, v);
           if (!d) { if (l.live && Date.now() - l.live.at > C.MAX_AGE) { l.live = null; l.delay = 0; } continue; }
           const b = C.project([l.from.lat, l.from.lon], trip.line, trip.cum).along;
-          l.delay = d.delay; l.live = { ...d, trip, board: b }; if (S.view === 'results') sortList(); render();
+          l.delay = d.delay; l.live = { ...d, trip, board: b }; render();
         }
       for (const l of ls) l.failed = false;
       } catch (e) { if (run.signal.aborted) return; console.warn('live', ref, e.message); for (const l of ls) l.failed = true; }
@@ -402,7 +429,7 @@ async function live() {
     await Promise.all([0, 1, 2].map(async () => { while (jobs.length && !run.signal.aborted) await work(jobs.shift()); }));
   } finally { if (liveBusy === run) liveBusy = null; }
   if (run.signal.aborted) return;
-  if (S.view === 'results') sortList(); render();
+  resort(); render();
 }
 // While travelling: is there now a faster way from here?
 async function recheck(force) {
@@ -418,7 +445,7 @@ async function recheck(force) {
 
 // ---------- journey progress
 const leg = () => S.it.legs[S.idx];
-function timing() { const l = leg(), p = !C.isRide(l) && livePos() ? C.progress(l, livePos()) : null; return C.retime(S.it, Date.now(), S.idx, p && p.off < 500 ? p.left : (S.view === 'nav' && !C.isRide(l) ? l.meters : null), S.onboard); }
+function timing(it = S.it) { const l = leg(), p = !C.isRide(l) && livePos() ? C.progress(l, livePos()) : null; return C.retime(it, Date.now(), S.idx, p && p.off < 500 ? p.left : (S.view === 'nav' && !C.isRide(l) ? l.meters : null), S.onboard); }
 function step() {
   const l = leg(); if (C.isRide(l) && !S.onboard) S.onboard = true;
   else if (S.idx < S.it.legs.length - 1) { S.idx++; S.onboard = false; } else return arrive();
@@ -498,15 +525,15 @@ function render() {
     const q = (k, t) => { const p = store.get(k); return `<button data-a="quick" data-k="${k}">${I(k)}<span><b>${t}</b><small class="two-l">${p ? esc(p.name) : 'הוספת כתובת'}</small></span></button>`; };
     const intro = !store.get('intro') && !store.get('recent', []).length;
     const tip = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone && !store.get('tip');
-    const t = trip(); html = (t ? `<button class="going" data-a="resume"><span class="badge">${I('loc')}</span><span><b>מסע פעיל</b><small class="two-l">אל ${esc(t.to.name)} · הגעה ${C.clock(C.T(t.it.legs.at(-1).endTime))}</small></span><b>חזרה למסע</b></button>` : '') + (intro ? `<div class="tip intro"><span><b>הדרך המהירה באוטובוס וברכבת</b><small>מחפשים יעד, בוחרים מסלול ומקבלים ליווי עד ההגעה: מתי לצאת, כמה הליכה יש, איפה מחליפים וכמה זמן נשאר.</small></span><button class="icon" data-a="intro" aria-label="סגירת ההסבר">${I('x')}</button></div>` : '') + (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + recents('favs', 5, 'favTo') + recents('recent', 5, 'recent') + (nearList.length ? `<h2>תחנות קרובות</h2>${nearList.map(stopRow).join('')}` : '') + '<p class="src">הזמנים מלוח הזמנים הרשמי. ביטולים ושינויים של הרגע האחרון לא תמיד מופיעים, ולכן בנסיעה חשובה כדאי לבדוק גם בשילוט בתחנה.<br>מקורות: <a href="https://transitous.org/sources/" target="_blank" rel="noopener">Transitous</a>, <a href="https://www.esri.com" target="_blank" rel="noopener">Esri</a> (כתובות), <a href="https://open-bus-map-search.hasadna.org.il/" target="_blank" rel="noopener">הסדנא לידע ציבורי</a>, <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></p>'; loadNear();
+    const t = trip(); html = (t ? `<button class="going" data-a="resume"><span class="badge">${I('loc')}</span><span><b>מסע פעיל</b><small class="two-l">אל ${esc(t.to.name)} · הגעה ${C.clock(C.T(t.it.legs.at(-1).endTime))}</small></span><b>חזרה למסע</b></button>` : '') + (intro ? `<div class="tip intro"><span><b>הדרך המהירה באוטובוס וברכבת</b><small>מחפשים יעד, בוחרים מסלול ומקבלים ליווי עד ההגעה: מתי לצאת, כמה הליכה יש, איפה מחליפים וכמה זמן נשאר.</small></span><button class="icon" data-a="intro" aria-label="סגירת ההסבר">${I('x')}</button></div>` : '') + (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + recents('favs', 5, 'favTo') + recents('recent', 5, 'recent') + (nearList.length ? `<h2>תחנות קרובות</h2>${nearList.map(stopRow).join('')}` : '') + '<p class="src">הזמנים מלוח הזמנים הרשמי. ביטולים ושינויים של הרגע האחרון לא תמיד מופיעים, ולכן בנסיעה חשובה כדאי לבדוק גם בשילוט בתחנה.<br>מקורות: <a href="https://transitous.org/sources/" target="_blank" rel="noopener">Transitous</a>, <a href="https://www.esri.com" target="_blank" rel="noopener">Powered by Esri</a> (כתובות), <a href="https://open-bus-map-search.hasadna.org.il/" target="_blank" rel="noopener">הסדנא לידע ציבורי</a>, <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></p>'; loadNear();
   } else {
     paint(top, `<div class="trip"><button data-a="back" aria-label="חזרה">${I('back')}</button><div class="pts"><button data-a="editFrom"><i></i><span class="cut">${esc((S.from || HERE).name)}</span></button><button data-a="search"><i class="end"></i><b class="cut">${esc(S.to?.name)}</b></button></div><button data-a="swap" aria-label="החלפת כיוון">${I('swap')}</button></div>`);
     if (S.view === 'adjust') html = `<b>איפה זה בדיוק?</b><p class="wk">מזיזים את המפה עד שהסיכה נמצאת על ${esc(S[S.adj].name)}.</p><button class="go" data-a="adjusted">זה המקום</button>`;
     else if (S.view === 'done') html = `<div class="empty"><b>הגעת ליעד</b>${esc(S.to.name)}<button class="go" data-a="home">סיום</button></div>`;
     else if (S.view === 'detail') html = detail();
-    else if (S.loading) html = `${modes()}<b>${origin() ? 'מחפשים את הדרך המהירה' : 'מאתרים את המיקום שלך'}</b><div class="load"></div><div class="load"></div>`;
-    else if (S.error) { const [a, b, c, d] = { loc: ['אין גישה למיקום', 'אפשר לאשר מיקום בהגדרות הטלפון, או לבחור נקודת יציאה.', 'editFrom', 'בחירת נקודת יציאה'], net: ['לא הצלחנו לחשב מסלול', 'כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.', 'retry', 'ניסיון נוסף'], none: ['לא נמצאה דרך עכשיו', 'ייתכן שאין תחבורה ציבורית בשעה הזו. אפשר לבחור שעה אחרת.', 'retry', 'ניסיון נוסף'] }[S.error === 'none' && S.mode !== 'all' ? 'mode' : S.error] || [S.mode === 'rail' ? 'לא נמצאה נסיעה ברכבת' : 'לא נמצאה נסיעה באוטובוס', 'אפשר לבדוק דרכים אחרות להגיע.', 'anyMode', 'הצגת כל הדרכים']; html = `${S.error === 'loc' ? '' : modes()}<div class="empty"><b>${a}</b>${b}<button class="go" data-a="${c}">${d}</button></div>`; }
-    else html = modes() + approxNote() + liveNote(S.list) + S.list.map(card).join('') + `<button class="go ghost" data-a="more" ${S.busy ? 'disabled' : ''}>${S.busy ? 'מחפשים…' : 'עוד מסלולים'}</button>`;
+    else if (S.loading) html = `${modes()}<b>${origin() ? 'מחפשים את הדרך המהירה' : 'מאתרים את המיקום שלך'}</b>${S.slow ? '<p class="wk" role="status">החיפוש לוקח יותר מהרגיל. ממשיכים לנסות עוד כמה שניות.</p>' : ''}<div class="load"></div><div class="load"></div>`;
+    else if (S.error) { const [a, b, c, d] = { loc: ['אין גישה למיקום', 'אפשר לאשר מיקום בהגדרות הטלפון, או לבחור נקודת יציאה.', 'editFrom', 'בחירת נקודת יציאה'], net: ['לא הצלחנו לחשב מסלול', 'כדאי לבדוק את החיבור לאינטרנט ולנסות שוב.', 'retry', 'ניסיון נוסף'], slow: ['החיפוש נמשך יותר מדי זמן', 'ייתכן ששירות המסלולים עמוס או שהחיבור איטי.', 'retry', 'ניסיון נוסף'], none: ['לא נמצאה דרך עכשיו', 'ייתכן שאין תחבורה ציבורית בשעה הזו. אפשר לבחור שעה אחרת.', 'retry', 'ניסיון נוסף'] }[S.error === 'none' && S.mode !== 'all' ? 'mode' : S.error] || [S.mode === 'rail' ? 'לא נמצאה נסיעה ברכבת' : 'לא נמצאה נסיעה באוטובוס', 'אפשר לבדוק דרכים אחרות להגיע.', 'anyMode', 'הצגת כל הדרכים']; html = `${S.error === 'loc' ? '' : modes()}<div class="empty"><b>${a}</b>${b}<button class="go" data-a="${c}">${d}</button></div>`; }
+    else html = modes() + (S.searching ? '<div class="sk more" role="status"><span class="spin"></span>ממשיכים לחפש דרכים נוספות…</div>' : '') + approxNote() + liveNote(S.list) + (S.reordered ? '<p class="live moved order" role="status">סדר המסלולים עודכן לפי מידע חי</p>' : '') + S.list.map(card).join('') + (S.searching ? '' : `<button class="go ghost" data-a="more" ${S.busy ? 'disabled' : ''}>${S.busy ? 'מחפשים…' : 'עוד מסלולים'}</button>`);
   }
   if (html != null) paint(sh, html); size();
 }
@@ -516,16 +543,17 @@ const modes = () => `<div class="seg mode">${[['all', 'הכול'], ['rail', 'ר�
 <div class="opts"><select id="when" aria-label="מתי נוסעים">${opts([['now', 'עכשיו'], ['dep', 'לצאת בשעה…'], ['arr', 'להגיע עד…']], S.when.type)}</select>${S.when.type === 'now' ? '' : `<input id="whenT" type="datetime-local" aria-label="תאריך ושעה" value="${localInput(S.when.t)}">`}<select id="sort" aria-label="סדר התוצאות">${opts([['fast', S.when.type === 'arr' ? 'יציאה מאוחרת' : 'הגעה מוקדמת'], ['short', 'נסיעה קצרה'], ['walk', 'פחות הליכה'], ['change', 'פחות החלפות']], S.sort)}</select></div>`;
 document.addEventListener('change', e => {
   const { id, value } = e.target; if (!['when', 'whenT', 'sort'].includes(id)) return; e.target.blur();
-  if (id === 'sort') { S.sort = value; sortList(); return render(); }
+  if (id === 'sort') { S.sort = value; S.reordered = false; sortList(); return render(); }
   if (id === 'when') S.when = value === 'now' ? { type: 'now' } : { type: value, t: value === 'arr' ? Math.max(Date.now(), ...S.list.slice(0, 1).map(i => C.retime(i, Date.now()).eta)) + 3600e3 : S.when.t || Date.now() + 1800e3 };
   else if (value) S.when.t = new Date(value).getTime(); plan();
 });
 const size = () => { const st = document.documentElement.style; st.setProperty('--t', $('#top').offsetHeight + 'px'); st.setProperty('--h', $('#panel').offsetHeight + 'px'); };
 const day = t => { const f = x => new Date(x).toLocaleDateString('he-IL', { weekday: 'long', timeZone: 'Asia/Jerusalem' }); return f(t) === f(Date.now()) && t - Date.now() < 864e5 ? '' : f(t); };
-// Two different "bests", each named for what it is and compared over the whole list.
+// Two different "bests", each named for what it is and given to one journey only. Equal arrivals: the one that leaves last.
 function tagsOf(it, now) {
-  const all = S.list.map(i => ({ i, r: C.retime(i, now) })).filter(x => x.r.missed < 0).map(x => ({ i: x.i, eta: x.r.eta, dur: x.r.eta - x.r.leaveAt })), me = all.find(x => x.i === it); if (!me || all.length < 2) return [];
-  const m = x => Math.round(x / 60e3), out = []; if (S.when.type !== 'arr' && all.every(x => m(me.eta) <= m(x.eta))) out.push('הגעה ראשונה'); if (all.every(x => m(me.dur) <= m(x.dur))) out.push('נסיעה הכי קצרה'); return out;
+  const all = S.list.map(i => ({ i, r: C.retime(i, now) })).filter(x => x.r.missed < 0).map(x => ({ i: x.i, eta: mins(x.r.eta), out: mins(x.r.leaveAt), n: x.i.legs.filter(C.isRide).length })); if (all.length < 2) return [];
+  const first = (...by) => all.slice().sort((a, b) => by.reduce((s, f) => s || f(a) - f(b), 0))[0].i, tags = [];
+  if (S.when.type !== 'arr' && first(x => x.eta, x => -x.out, x => x.n) === it) tags.push('הגעה ראשונה'); if (first(x => x.eta - x.out, x => x.eta, x => x.n) === it) tags.push('נסיעה הכי קצרה'); return tags;
 }
 function card(it, i) {
   const now = Date.now(), r = C.retime(it, now), f = it.legs.find(C.isRide), wait = r.leaveAt - now, bad = r.missed >= 0, n = it.legs.filter(C.isRide).length;
@@ -539,10 +567,13 @@ function card(it, i) {
   ${bad ? '' : tightNote(it)}
   <span class="head">${bad ? '<span class="live late">ההחלפה צפויה להתפספס</span>' : f ? status(f) : '<span class="live plan">הליכה בלבד</span>'}<small>${n > 1 ? (n === 2 ? 'החלפה אחת' : n - 1 + ' החלפות') : f ? 'ללא החלפות' : ''}</small></span></button>`;
 }
-// Says so when live data has moved the times away from the timetable.
-function movedNote(it, now) {
-  const a = C.retime(it, now), b = C.retime({ ...it, legs: it.legs.map(l => ({ ...l, live: null, delay: 0, realTime: false })) }, now), was = [Math.abs(a.leaveAt - b.leaveAt) >= 60e3 && `יציאה ${C.clock(b.leaveAt)}`, Math.abs(a.eta - b.eta) >= 60e3 && `הגעה ${C.clock(b.eta)}`].filter(Boolean);
-  return was.length ? `<span class="live">עודכן לפי מידע חי (במקור ${was.join(', ')})</span>` : '';
+// Says so when live data has moved the times away from the timetable, and when they went back to it.
+const planned = it => ({ ...it, legs: it.legs.map(l => ({ ...l, live: null, delay: 0, realTime: false })) });
+function movedNote(it, now, nav) {
+  const a = nav ? timing(it) : C.retime(it, now), b = nav ? timing(planned(it)) : C.retime(planned(it), now), diff = (x, y) => C.clock(x) !== C.clock(y);
+  const was = [!nav && diff(a.leaveAt, b.leaveAt) && `יציאה ${C.clock(b.leaveAt)}`, diff(a.eta, b.eta) && `הגעה ${C.clock(b.eta)}`].filter(Boolean);
+  if (was.length) { it.moved = true; return `<span class="live moved">עודכן לפי מידע חי (במקור ${was.join(', ')})</span>`; }
+  return it.moved && !it.legs.some(l => l.realTime || C.isFresh(l, now)) ? '<span class="live plan moved">אין כרגע מידע חי עדכני, והזמנים חזרו ללוח הזמנים</span>' : '';
 }
 const tightNote = it => { const m = Math.floor(C.spare(it, Date.now()) / 60e3); return m < 2 ? `<span class="live late">החלפה צמודה: ${m < 1 ? 'פחות מדקה פנויה' : 'דקה אחת פנויה'}</span>` : ''; };
 // With a broken connection these are the planned times; the warning beside them says why they may not hold.
@@ -589,7 +620,7 @@ function renderNav() {
   <div class="now ${C.kind(l)}"><span class="badge">${badge}</span><div><h1>${h}</h1><small>${sub}</small></div></div>
   ${stats(r.eta - now, left, r.eta, walkMs(S.it.legs.slice(S.idx + 1)) + (C.isRide(l) ? 0 : l.duration * 1000 * (p && p.off < 500 ? Math.min(1, p.left / Math.max(1, l.meters)) : 1)))}
   <div class="two"><button class="go" data-a="step">${btn}</button><button class="go ghost" data-a="stop" style="flex:.5">סיום</button></div>
-  ${C.isRide(l) ? `<p style="margin-top:12px">${status(l)}${C.isFresh(l) ? ` <small>· ${ageText(l)}</small>` : ''}</p>` : ''}${liveNote([S.it])}<button class="go ghost sharebtn" data-a="share">${I('share')}שיתוף המסלול</button>${timeline(r, S.idx)}`); size();
+  ${C.isRide(l) ? `<p style="margin-top:12px">${status(l)}${C.isFresh(l) ? ` <small>· ${ageText(l)}</small>` : ''}</p>` : ''}${movedNote(S.it, now, true)}${liveNote([S.it])}<button class="go ghost sharebtn" data-a="share">${I('share')}שיתוף המסלול</button>${timeline(r, S.idx)}`); size();
   const vl = C.isRide(l) ? l : next && C.isRide(next) ? next : null; mark('veh', null); if (vl && near(vl)) mark('veh', near(vl).pos, 'veh ' + C.kind(vl), I(C.kind(vl)) + `<bdi>${esc(label(vl))}</bdi>`);
 }
 
@@ -598,7 +629,7 @@ async function copy(s) {
   const a = document.createElement('textarea'); a.value = s; a.style.cssText = 'position:fixed;opacity:0'; document.body.append(a); a.select(); try { return document.execCommand('copy'); } catch { return false; } finally { a.remove(); }
 }
 // ---------- actions
-const goHome = () => { S.view = 'home'; S.going = null; wantKey = null; S.needPos = false; S.loading = false; fitted = null; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; S.when = { type: 'now' }; S.pool = []; planN++; mark('veh', null); drawRoute(); render(); homeMap(400); };
+const goHome = () => { S.view = 'home'; S.going = null; wantKey = null; S.needPos = false; S.loading = false; fitted = null; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; S.when = { type: 'now' }; S.pool = []; planN++; planCtl?.abort(); S.searching = false; mark('veh', null); drawRoute(); render(); homeMap(400); };
 const endNav = () => { native('keepOn', false); lock?.release?.(); lock = null; mark('veh', null); };
 const A = {
   tip: () => { store.set('tip', 1); render(); },

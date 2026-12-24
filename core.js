@@ -183,16 +183,21 @@ export const clock = t => new Date(t).toLocaleTimeString('he-IL', { hour: '2-dig
 export const routeRef = id => (/(\d+)$/.exec(id || '') || [])[1];
 
 // ---------- search ranking
-const SAME = { 'ת': 'תחנה', 'תחנת': 'תחנה', 'שד': 'שדרות', 'קריית': 'קרית', 'סנט': 'סמטת' };
+const SAME = { 'ת': 'תחנה', 'תחנת': 'תחנה', 'שד': 'שדרות', 'סנט': 'סמטת' };
 // Spelling that does not change the place: quotes, dashes, a leading "ה", and the word "street" itself.
-const words = s => String(s || '').toLowerCase().replace(/["'׳״’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(w => w && w !== 'רחוב' && w !== 'רח').map(w => w.length > 3 && w[0] === 'ה' ? w.slice(1) : w).map(w => SAME[w] || w);
+const words = s => String(s || '').toLowerCase().replace(/["'׳״’]/g, '').replace(/יי/g, 'י').replace(/וו/g, 'ו').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(w => w && w !== 'רחוב' && w !== 'רח').map(w => w.length > 3 && w[0] === 'ה' ? w.slice(1) : w).map(w => SAME[w] || w);
+// Towns that were joined together: sources and people often use only one half of the name.
+const TOWNS = { 'קדימה־צורן': ['קדימה', 'צורן'], 'תל אביב־יפו': ['תל אביב', 'יפו'], 'מודיעין־מכבים־רעות': ['מודיעין', 'מכבים', 'רעות', 'מכבים רעות'], 'בנימינה־גבעת עדה': ['בנימינה', 'גבעת עדה'], 'יהוד־מונוסון': ['יהוד', 'נווה מונוסון', 'מונוסון'], 'פרדס חנה־כרכור': ['פרדס חנה', 'כרכור'], 'מעלות־תרשיחא': ['מעלות', 'תרשיחא'], 'כוכב יאיר־צור יגאל': ['כוכב יאיר', 'צור יגאל'], 'בית אריה־עופרים': ['בית אריה', 'עופרים'] };
+const same = s => words(s).join(' '), FULL = new Map(Object.entries(TOWNS).flatMap(([full, parts]) => [full, ...parts].map(x => [same(x), full])));
+export const fullTown = s => FULL.get(same(s)) || String(s || '').replace(/\s*[-–־]\s*/g, '־');
+const town = s => words(fullTown(s));
 // Is some result a full match for everything that was typed?
 // "town street number": the same address the usual way round, one guess for each place the town's name may end.
 export const flipHouse = q => { const h = splitHouse(q), w = h && !h.city.trim() ? h.road.replace(/,/g, ' ').split(/\s+/) : []; return w.slice(1).map((_, i) => `${w.slice(i + 1).join(' ')} ${h.n}, ${w.slice(0, i + 1).join(' ')}`).reverse(); };
 // With the address itself found, other towns' streets are only noise.
 export function sameTown(list, q) {
-  const h = splitHouse(q), town = words(h?.city); if (!town.length || !covers(list, q)) return list;
-  return list.filter(p => { const c = words(p.city); return !c.length || town.every(w => c.includes(w)) || c.every(w => town.includes(w)); });
+  const h = splitHouse(q), want = town(h?.city); if (!want.length || !covers(list, q)) return list;
+  return list.filter(p => { const c = town(p.city); return !c.length || want.every(w => c.includes(w)) || c.every(w => want.includes(w)); });
 }
 export const covers = (list, q) => { const w = words(q); return list.some(p => { const all = words(`${p.name} ${p.city}`); return w.every(x => all.includes(x)); }); };
 // Stops are written "ת. מרכזית" and railway stations without the word "train", so such searches are run a second way too.
@@ -203,25 +208,27 @@ export const splitHouse = q => { const m = q.match(/^(\D*\p{L}\D*?)\s+(\d{1,4})[
 export function placeHouse(list, q) {
   const h = splitHouse(q); if (!h) return list; const count = (a, b) => a.filter(w => b.includes(w)).length;
   // "street number city": the words before the number name the street, the ones after it the city.
-  const fits = p => { if (!p.street) return 0; const road = words(p.road), city = words(p.city), on = count(words(h.road), road); return on && (words(h.city).length ? on + (count(words(h.city), city) === words(h.city).length || count(city, words(h.city)) === city.length ? 10 : 0) : on + count(words(h.road), city)); };
+  const fits = p => { if (!p.street) return 0; const road = words(p.road), city = town(p.city), on = count(words(h.road), road); return on && (town(h.city).length ? on + (count(town(h.city), city) === town(h.city).length || count(city, town(h.city)) === city.length ? 10 : 0) : on + count(words(h.road), city)); };
   const top = Math.max(0, ...list.map(p => fits(p) || 0)), good = list.filter(p => top && fits(p) === top);
-  if (good.some(p => parseInt(p.house) === h.n) || words(h.city).length && top < 10) return list; // known exactly, or not in that town at all
+  if (good.some(p => parseInt(p.house) === h.n) || town(h.city).length && top < 10) return list; // known exactly, or not in that town at all
   const by = new Map(); for (const p of good) { const k = p.road + '|' + p.city, d = p.house ? Math.abs(parseInt(p.house) - h.n) : 12.5, o = by.get(k); if (!o || d < o.d) by.set(k, { p, d }); }
   const near = [...by.values()].map(({ p, d }) => ({ ...p, name: `${p.road} ${h.n}${p.city ? ', ' + p.city : ''}`, approx: true, sub: 'כתובת · ' + (p.house ? (d > 12 ? `המספר הקרוב ביותר שנמצא: ${p.house}` : `מיקום משוער, ליד מספר ${p.house}`) : 'מיקום משוער: הרחוב בלי מספר הבית') }));
   return [...near, ...list.filter(p => !good.includes(p))];
 }
 const BIG = /bus_station|hospital|university|college|mall|airport|aerodrome|stadium|^place|shop_other|railway/, SMALL = /convenience|artwork|memorial|shelter|post_office|florist|parking|library|helipad|jewish/;
 export function rankPlaces(list, q, pos) {
-  const want = words(q), num = w => /^\d+$/.test(w), weight = want.reduce((s, w) => s + (num(w) ? .5 : 1), 0) || 1, house = splitHouse(q), before = words(house?.road), after = words(house?.city), taxi = /מוניות/;
+  const want = words(q), num = w => /^\d+$/.test(w), weight = want.reduce((s, w) => s + (num(w) ? .5 : 1), 0) || 1, house = splitHouse(q), before = words(house?.road), after = town(house?.city), taxi = /מוניות/;
   const score = (p, i) => {
-    const rail = p.modes?.includes('REGIONAL_RAIL'), name = words(p.name), all = [...name, ...words(p.city), ...(rail ? ['תחנה', 'רכבת'] : [])];
+    const rail = p.modes?.includes('REGIONAL_RAIL'), name = words(p.name), all = [...name, ...town(p.city), ...(rail ? ['תחנה', 'רכבת'] : [])];
     const split = house && p.street && after.length;
-    const hit = want.map(w => split && !num(w) ? +(before.includes(w) && words(p.road).includes(w) || after.includes(w) && words(p.city).includes(w)) : all.includes(w) ? 1 : num(w) ? 0 : all.some(x => x.startsWith(w)) ? .8 : all.some(x => w.length > 2 && x.includes(w)) ? .5 : 0), cover = hit.reduce((a, b, k) => a + b * (num(want[k]) ? .5 : 1), 0) / weight;
+    const hit = want.map(w => split && !num(w) ? +(before.includes(w) && words(p.road).includes(w) || after.includes(w) && town(p.city).includes(w)) : all.includes(w) ? 1 : num(w) ? 0 : all.some(x => x.startsWith(w)) ? .8 : all.some(x => w.length > 2 && x.includes(w)) ? .5 : 0), cover = hit.reduce((a, b, k) => a + b * (num(want[k]) ? .5 : 1), 0) / weight;
     const extra = name.filter(x => !want.some(w => x.startsWith(w))).length;
     let s = cover * 2 - extra * .03 - i * .005 + (cover === 1 && !extra && !p.street ? .3 : 0);
     if (house && p.street) s += .3;
+    // The house itself always comes before its street.
+    if (house && p.street && parseInt(p.house) === house.n && words(p.road).some(w => before.includes(w)) && (!after.length || after.every(w => town(p.city).includes(w)))) s += 1;
     // Someone who names a town does not want the same street elsewhere.
-    if (house && after.length && words(p.city).length && !after.every(w => words(p.city).includes(w)) && !words(p.city).every(w => after.includes(w))) s -= 1.5;
+    if (house && after.length && town(p.city).length && !after.every(w => town(p.city).includes(w)) && !town(p.city).every(w => after.includes(w))) s -= 1.5;
     if (p.stop) s += rail ? .35 : p.modes?.length ? .1 + Math.min(.15, (p.importance || 0) * 300) : -.25;
     if (/הורדה/.test(p.name)) s -= .15;
     if (taxi.test(p.name) && !taxi.test(q)) s -= .6;
