@@ -4,9 +4,11 @@
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme:light)"><meta name="theme-color" content="#14181d" media="(prefers-color-scheme:dark)">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="דרך">
 <link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preconnect" href="https://tiles.openfreemap.org" crossorigin><link rel="preconnect" href="https://api.transitous.org" crossorigin>
 <link rel="stylesheet" href="vendor/maplibre-gl.css"><link rel="stylesheet" href="style.css"></head>
 <body>
 <div id="map" aria-label="מפה"></div>
+<div id="mapload" role="status"><span class="spin"></span><span>המפה נטענת…</span></div>
 <header id="top"></header>
 <button id="locate" class="round" aria-label="המיקום שלי"></button>
 <div id="panel"><button id="grab" aria-label="שינוי גובה החלונית"></button><main id="sheet"></main></div>

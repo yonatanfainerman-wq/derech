@@ -100,40 +100,41 @@ export function estimate(trip, d, now = Date.now()) {
   const p = trip.line[k - 1], q = trip.line[k], g = trip.cum[k] > trip.cum[k - 1] ? (along - trip.cum[k - 1]) / (trip.cum[k] - trip.cum[k - 1]) : 0;
   return { along, pos: [p[0] + (q[0] - p[0]) * g, p[1] + (q[1] - p[1]) * g] };
 }
-export const dep = l => l.realTime ? T(l.startTime) : T(l.scheduledStartTime || l.startTime) + l.delay;
-export const arr = l => l.realTime ? T(l.endTime) : T(l.scheduledEndTime || l.endTime) + l.delay;
+// A sighting older than FRESH says nothing exact any more, so the timetable counts again.
+export const isFresh = (l, now = Date.now()) => !!l.live && now - l.live.at <= FRESH;
+const late = (l, now) => l.live && !isFresh(l, now) ? 0 : l.delay || 0;
+export const dep = (l, now) => l.realTime ? T(l.startTime) : T(l.scheduledStartTime || l.startTime) + late(l, now);
+export const arr = (l, now) => l.realTime ? T(l.endTime) : T(l.scheduledEndTime || l.endTime) + late(l, now);
 
 // Clock for the whole journey, from leg `idx` on. walkLeft = metres left in the current walk.
 export function retime(it, now, idx = 0, walkLeft = null, onboard = false) {
-  const legs = it.legs, times = []; let t = null, missed = -1;
+  const legs = it.legs, times = []; let t = null, missed = -1, miss = null;
   const firstRide = legs.findIndex((l, i) => i >= idx && isRide(l));
   if (firstRide < 0 && idx === 0 && walkLeft == null) t = Math.max(now, T(it.startTime));
   if (idx > 0 || walkLeft != null) t = now;
   if (t == null) { // not started: leave so as to reach the first ride on time
     const w = legs.slice(0, firstRide).reduce((s, l) => s + l.duration * 1000, 0);
-    t = dep(legs[firstRide]) - w;
+    t = dep(legs[firstRide], now) - w;
   }
-  // A vehicle last seen late a while ago may have caught up, so nobody is told to leave later because of it.
-  const l0 = legs[firstRide]; if (idx === 0 && walkLeft == null && l0?.live && now - l0.live.at > FRESH) t -= Math.max(0, dep(l0) - T(l0.scheduledStartTime || l0.startTime));
   const leaveAt = t;
   for (let i = idx; i < legs.length; i++) {
     const l = legs[i];
     if (isRide(l)) {
-      const d = dep(l), a = arr(l);
+      const d = dep(l, now), a = arr(l, now);
       const riding = i === idx && onboard;
-      if (isCancelled(l) || (!riding && t > d + 45e3)) { if (missed < 0) missed = i; }
+      if (isCancelled(l) || (!riding && t > d + 60e3)) { if (missed < 0) { missed = i; miss = { at: t, dep: d }; } }
       times[i] = { start: riding ? Math.min(d, now) : Math.max(t, d), end: Math.max(a, now) }; t = times[i].end;
     } else {
       const left = i === idx && walkLeft != null ? l.duration * Math.min(1, walkLeft / Math.max(1, l.meters)) : l.duration;
       times[i] = { start: t, end: t + left * 1000 }; t = times[i].end;
     }
   }
-  return { times, eta: t, missed, leaveAt };
+  return { times, eta: t, missed, miss, leaveAt };
 }
 // The shortest spare time (ms) at any change, after the walk. Infinity when there is nothing to change.
 export function spare(it, now) {
   let end = null, walk = 0, min = Infinity;
-  for (const l of it.legs) { if (!isRide(l)) { walk += l.duration * 1000; continue; } if (end != null) min = Math.min(min, dep(l) - end - walk); end = arr(l); walk = 0; }
+  for (const l of it.legs) { if (!isRide(l)) { walk += l.duration * 1000; continue; } if (end != null) min = Math.min(min, dep(l, now) - end - walk); end = arr(l, now); walk = 0; }
   return min;
 }
 export function progress(leg, pos) {
@@ -156,6 +157,8 @@ export function join(ways, onward, station) {
   return { ...onward, startTime: way.startTime, legs: [...legs, ...onward.legs.slice(k)] };
 }
 // Join several searches and drop repeats. best: journeys no other one beats on every count. rest: everything else.
+// A short stable name for a journey, for links.
+export const shortKey = it => { let h = 2166136261; for (const c of keyOf(it)) h = Math.imul(h ^ c.codePointAt(0), 16777619) >>> 0; return h.toString(36); };
 export const keyOf = it => it.legs.filter(isRide).map(l => l.tripId + '@' + l.from.name).join('|') || 'walk';
 export function merge(list, now, arriveBy = false) {
   const seen = new Set(), x = [];
