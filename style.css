@@ -1,8 +1,8 @@
 @font-face{font-family:Rubik;src:url(vendor/rubik-hebrew-wght-normal.woff2);font-weight:300 900;unicode-range:U+0590-05FF,U+20AA,U+FB1D-FB4F}
 @font-face{font-family:Rubik;src:url(vendor/rubik-latin-wght-normal.woff2);font-weight:300 900;unicode-range:U+0000-00FF,U+2000-206F}
-:root{color-scheme:light;--bg:#fff;--soft:#f3f5f6;--ink:#13181d;--w:560px;--dim:#47515a;--line:#e4e8eb;--act:#13181d;--on:#fff;
+:root{color-scheme:light;--bg:#fff;--soft:#f3f5f6;--ink:#13181d;--w:560px;--dim:#3f4952;--line:#e4e8eb;--act:#13181d;--on:#fff;
 --bus:#0b8052;--rail:#1c5bd8;--tram:#cc2f4b;--walk:#8a949d;--late:#b4480a;--ok:#0b8052;--sh:0 6px 28px #0f1a2424,0 1px 3px #0f1a241a}
-@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14181d;--soft:#20262d;--ink:#f1f4f6;--dim:#b6c0c9;--line:#2c343c;--act:#f1f4f6;--on:#14181d;
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14181d;--soft:#20262d;--ink:#f1f4f6;--dim:#ccd4db;--line:#2c343c;--act:#f1f4f6;--on:#14181d;
 --bus:#2f9e6e;--rail:#4d83ee;--tram:#e2566f;--late:#f29a5c;--ok:#55c794;--sh:0 6px 28px #0008}}
 *{box-sizing:border-box;min-width:0;margin:0;-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
@@ -80,14 +80,14 @@ small{font-size:13.5px;color:var(--dim)}h2{font-size:15px;font-weight:500;color:
 #panel.adjust p{margin:4px 0 14px}
 #mapload{position:fixed;z-index:1;top:calc(env(safe-area-inset-top) + var(--t,58px) + 34px);left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:9px;background:var(--bg);border-radius:14px;box-shadow:var(--sh);padding:9px 15px;font-size:15px;white-space:nowrap}
 .going{display:flex;align-items:center;gap:13px;width:100%;min-height:66px;padding:10px 14px;margin-bottom:14px;border-radius:16px;background:var(--rail);color:#fff}.going small{color:#fff}.going>span:nth-child(2){flex:1}.going>b{font-size:15px;white-space:nowrap}
-.extra{margin-top:10px}.extra .go,.sharebtn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px;font-size:15.5px}.sharebtn{margin-top:14px}.extra+.wk,.note+.wk{margin-top:14px}[data-a=fav][aria-pressed=true] svg{fill:currentColor}
+.extra{margin-top:10px}.extra+.live{display:block;margin-top:12px}.live{white-space:normal}.extra .go,.sharebtn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px;font-size:15.5px}.sharebtn{margin-top:14px}.extra+.wk,.note+.wk{margin-top:14px}[data-a=fav][aria-pressed=true] svg{fill:currentColor}
 #ask input{width:100%;height:46px;border-radius:12px;background:var(--soft);padding:0 12px;direction:ltr}.when{flex-wrap:wrap}
 /* Wide window: one column beside the map, the same for every screen. Keep the condition in step with app.js. */
-@media(min-width:840px),(min-width:600px) and (max-height:560px){:root{--w:min(440px,48vw);--m:max(16px,calc((100vw - 1360px)/2))}
-#map{inset:16px calc(var(--m) + var(--w) + 16px) 16px var(--m);border-radius:24px;box-shadow:0 0 0 1px var(--line)}#mapload{top:50%;left:calc((100vw - var(--w) - 16px)/2)}
+@media(min-width:840px),(min-width:600px) and (max-height:560px){:root{--w:min(440px,48vw);--m:max(16px,calc((100vw - 1200px)/2))}
+#map{inset:16px calc(var(--m) + var(--w) + 16px) 16px var(--m);max-height:820px;border-radius:24px;box-shadow:0 0 0 1px var(--line)}#mapload{top:min(50%,410px);left:calc((100vw - var(--w) - 16px)/2)}
 #top,#panel,#search{left:auto;right:var(--m);width:var(--w);margin:0}#top{top:16px}
 #panel,#panel.results{bottom:auto;top:calc(var(--t,58px) + 28px);height:auto;max-height:calc(100dvh - var(--t,58px) - 44px);border-radius:24px}#panel.nav{top:16px;max-height:calc(100dvh - 32px)}
 #grab{display:none}#sheet{padding-top:16px}#search{top:16px;bottom:16px;border-radius:24px;box-shadow:var(--sh);padding:16px 16px 0}
-#locate{left:auto;right:calc(var(--m) + var(--w) + 32px);bottom:32px}#toast{inset:auto calc(var(--m) + 16px) 32px auto;max-width:calc(var(--w) - 32px)}
+#locate{left:auto;right:calc(var(--m) + var(--w) + 32px);bottom:max(32px,calc(100dvh - 820px))}#toast{inset:auto calc(var(--m) + 16px) 32px auto;max-width:calc(var(--w) - 32px)}
 .maplibregl-ctrl-bottom-right{right:auto!important;left:0;bottom:0!important}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

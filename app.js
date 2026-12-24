@@ -43,6 +43,15 @@ async function getOnce(url, ms = 20000, signal) {
 }
 
 // ---------- map
+// The ready-made dark style is black on black. These colours keep it dark but readable.
+const NIGHT = [[/^background/, '#1a2128'], [/water|river/, '#1b3a52'], [/wood|park/, '#1f302b'], [/landuse|landcover|pier/, '#1d252d'], [/building/, '#27313b'], [/casing|dashline/, '#1a2128'], [/motorway/, '#5b6a78'], [/major/, '#4a5764'], [/minor|path|taxiway|runway|aeroway/, '#36424d'], [/rail/, '#4a5764'], [/boundary/, '#4a5764']];
+function nightColors() {
+  if (!dark.matches) return;
+  for (const l of map.getStyle().layers) {
+    if (l.source === 'r') continue; if (l.type === 'symbol') { map.setPaintProperty(l.id, 'text-color', /water/.test(l.id) ? '#8fb6d3' : '#c3cdd6'); map.setPaintProperty(l.id, 'text-halo-color', '#14181d'); continue; }
+    const c = NIGHT.find(([k]) => k.test(l.id))?.[1]; if (c && ['background', 'fill', 'line'].includes(l.type)) map.setPaintProperty(l.id, l.type + '-color', c);
+  }
+}
 const mapNote = m => { const el = $('#mapload'); el.hidden = !m; el.lastChild.textContent = m || ''; };
 let map, mapReady = false; const marks = {};
 const dark = matchMedia('(prefers-color-scheme:dark)');
@@ -51,16 +60,16 @@ async function initMap() {
   try {
     const src = await (await fetch('vendor/rtl.js')).blob();
     await maplibregl.setRTLTextPlugin(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), false).catch(e => console.warn('rtl', e));
-    map = new maplibregl.Map({ container: 'map', style: styleUrl(), center: store.get('pos') || [34.7818, 32.0853], zoom: store.get('pos') ? 14.5 : 11.5, attributionControl: false, dragRotate: false, pitchWithRotate: false });
-    if (S.pos) { mark('me', S.pos, 'me'); if (S.view === 'home') map.jumpTo({ center: [S.pos[1], S.pos[0]], zoom: 14.5 }); }
+    map = new maplibregl.Map({ container: 'map', style: styleUrl(), center: store.get('pos') || [34.8, 32.075], zoom: store.get('pos') ? 14 : 13, attributionControl: false, dragRotate: false, pitchWithRotate: false });
+    if (S.pos) mark('me', S.pos, 'me'); if (S.view === 'home') homeMap(0);
     map.touchZoomRotate.disableRotation();
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
-    map.on('style.load', () => { mapReady = true; hebrewLabels(); drawRoute(); });
-    let slow; map.on('dataloading', () => slow ||= setTimeout(() => mapNote('המפה נטענת…'), 400)); map.on('idle', () => { clearTimeout(slow); slow = null; mapNote(''); });
+    map.on('style.load', () => { mapReady = true; hebrewLabels(); nightColors(); drawRoute(); });
+    const shown = () => mapNote(''); map.on('sourcedata', e => { if (e.tile?.state === 'loaded') shown(); }); map.on('idle', () => { if (mapReady) shown(); }); // gone as soon as anything can be seen
     map.once('load', () => fit()); map.on('dragstart', () => fitted = null); map.on('move', () => { if (S.view === 'adjust') { const c = map.getCenter(); marks.aim?.setLngLat(c); } }); map.on('zoomstart', e => { if (e.originalEvent) fitted = null; });
     // Tiles that failed to arrive stay blank until asked for again, so ask again a few times.
     let tries = 0, again; const reload = () => { mapReady = false; map.setStyle(styleUrl(), { diff: false }); };
-    map.on('error', e => { if (e.tile || !mapReady) { clearTimeout(again); if (tries < 4) again = setTimeout(() => { tries++; reload(); }, 2000 * 2 ** tries); else { clearTimeout(slow); mapNote('המפה לא נטענה. כדאי לבדוק את החיבור לאינטרנט.'); } } });
+    map.on('error', e => { if (e.tile || !mapReady) { clearTimeout(again); if (tries < 4) again = setTimeout(() => { tries++; reload(); }, 2000 * 2 ** tries); else { mapNote('המפה לא נטענה. כדאי לבדוק את החיבור לאינטרנט.'); } } });
     addEventListener('online', () => { tries = 0; reload(); });
     map.once('idle', () => { const a = document.querySelector('.maplibregl-ctrl-attrib'); a?.classList.remove('maplibregl-compact-show'); a?.removeAttribute('open'); });
     map.on('contextmenu', e => pickOnMap(e.lngLat));
@@ -93,12 +102,14 @@ function drawRoute() {
 }
 // Shows all the points in the part of the map that no panel covers.
 let fitted = null;
-function fit(pts = fitted) {
+// Home: the surroundings of the person, in the middle of the part of the map that shows.
+function homeMap(ms) { const p = S.pos || (store.get('pos') || [34.8, 32.075]).slice().reverse(); fit([p], 14.5, ms); fitted = null; }
+function fit(pts = fitted, maxZoom = 16, ms = 600) {
   if (!pts?.length) return; fitted = pts; if (!map) return; map.resize();
   const b = new maplibregl.LngLatBounds(), H = innerHeight, box = $('#panel').getBoundingClientRect(); pts.forEach(p => b.extend([p[1], p[0]]));
   const m = $('#map'), e = Math.min(70, m.clientWidth * .12, m.clientHeight * .15); let padding = { top: e, bottom: e, left: e, right: e };
   if (!wide.matches) { const top = $('#top').offsetHeight + 45; padding = { top, bottom: Math.max(40, Math.min(H - box.top + 35, H - top - 40)), left: 45, right: 45 }; }
-  map.fitBounds(b, { padding, maxZoom: 16, duration: 600 });
+  map.fitBounds(b, { padding, maxZoom, duration: ms });
 }
 
 // ---------- location
@@ -108,7 +119,7 @@ function watch() {
   navigator.geolocation.watchPosition(p => {
     const first = !S.pos; S.pos = [p.coords.latitude, p.coords.longitude]; S.acc = p.coords.accuracy; S.posAt = Date.now();
     mark('me', S.pos, 'me'); if (first) { store.set('pos', [+S.pos[1].toFixed(2), +S.pos[0].toFixed(2)]); showFound(); }
-    if (first && S.view === 'home') map?.jumpTo({ center: [S.pos[1], S.pos[0]], zoom: 14.5 });
+    if (first && S.view === 'home') homeMap(0);
     if (first && S.needPos) plan();
     if (S.view === 'nav') { advance(); renderNav(); } else if (S.view === 'home') loadNear();
   }, e => { if (e.code === 1) { watching = false; S.denied = true; } if (S.view === 'results' && !origin()) { S.error = 'loc'; S.loading = false; render(); } }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
@@ -195,10 +206,10 @@ const recents = (key, max, a) => { const l = store.get(key, []); return l.length
 const skeleton = '<div class="sk" role="status"><span class="spin"></span>מחפשים…</div>' + '<div class="skrow"><i></i><span></span></div>'.repeat(5);
 function showFound(e = cur()) {
   const res = $('#res'); if (!res || e !== cur()) return; const from = e.f === 'from' && !e.as;
-  paint(res, !e.q.trim() ? (!refPos() ? '<p class="src">כדי לראות מרחק מכל תוצאה צריך לאשר גישה למיקום.</p>' : '') + (from ? row(HERE, 0, 'loc', 'here') : '') + recents('favs', 20, 'pickFav') + recents(from ? 'recentFrom' : 'recent', 8, from ? 'recentFrom' : 'pickRecent')
+  paint(res, !e.q.trim() ? (from ? row(HERE, 0, 'loc', 'here') : '') + recents('favs', 20, 'pickFav') + recents(from ? 'recentFrom' : 'recent', 8, from ? 'recentFrom' : 'pickRecent')
     : e.state === 'short' ? '<p class="empty">יש להקליד לפחות שתי אותיות.</p>' : e.state === 'load' ? skeleton
     : e.state === 'fail' ? '<div class="empty"><b>החיפוש לא זמין כרגע</b>כדאי לבדוק את החיבור לאינטרנט.<button class="go" data-a="research">ניסיון נוסף</button></div>'
-    : e.found.length ? e.found.map((p, i) => row(p, i, p.kind || 'pin')).join('')
+    : e.found.length ? (e.near ? '<p class="src">הכתובת המדויקת לא נמצאה. אלה התוצאות הקרובות ביותר:</p>' : '') + e.found.map((p, i) => row(p, i, p.kind || 'pin')).join('')
     : `<div class="empty"><b>לא נמצאו תוצאות עבור ״${esc(e.q.trim())}״</b>כדאי לבדוק את האיות, או לחפש רחוב ועיר, למשל ״הרצל 10 חיפה״. אפשר גם ללחוץ לחיצה ארוכה על המפה.</div>`);
 }
 function typed() {
@@ -212,25 +223,46 @@ async function beerSheva(h, signal) {
   const r = await getJSON('https://data.gov.il/api/3/action/datastore_search?' + new URLSearchParams({ resource_id: '66755b06-bf71-4e4e-989b-e6ee98cffb68', q: road, filters: JSON.stringify({ HouseNuber: h.n }), limit: 10 }), 8000, signal);
   return r.result.records.map(x => ({ type: 'ADDRESS', name: `${x.streetName} ${x.HouseNuber}${(x.letter || '').trim()}`, street: x.streetName, houseNumber: String(x.HouseNuber), lat: +x.lat, lon: +x.lon, areas: [{ name: 'באר שבע', default: true }] }));
 }
+// Esri's address service knows most house numbers in Israel. Its results may be used but not kept, so a saved
+// address keeps only its text and is looked up again when chosen.
+async function esri(q, signal) {
+  const r = await getJSON('https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?' + new URLSearchParams({ f: 'json', singleLine: q, countryCode: 'ISR', langCode: 'HEB', outFields: 'Addr_type,StName,AddNum,City', maxLocations: 6 }), 8000, signal);
+  if (!r.candidates) throw Error(r.error?.message || 'esri');
+  return r.candidates.filter(c => c.score >= 80 && /^(PointAddress|Subaddress|StreetAddress|StreetAddressExt|StreetName)$/.test(c.attributes.Addr_type) && c.attributes.StName).map(({ attributes: a, location: l }) => ({ type: 'ADDRESS', name: `${a.StName} ${a.AddNum || ''}`.trim(), street: a.StName, houseNumber: a.AddNum || '', lat: l.y, lon: l.x, areas: a.City ? [{ name: a.City, default: true }] : [], src: 'esri' }));
+}
+const toPlaces = list => list.filter(m => m.lat > 29 && m.lat < 33.6 && m.lon > 34 && m.lon < 36).map(m => {
+  const areas = m.areas || [], city = (areas.find(a => a.default) || areas.find(a => a.adminLevel === 8) || areas.at(-1))?.name || '', addr = [m.street, m.houseNumber].filter(Boolean).join(' '), stop = m.type === 'STOP', kind = stop ? stopKind(m) : 'pin', street = m.type === 'ADDRESS', nm = m.name || addr;
+  return { name: street && city ? `${nm}, ${city}` : nm, sub: street ? (m.houseNumber ? 'כתובת' : 'רחוב') : [stop ? (kind === 'rail' ? 'תחנת רכבת' : /מוניות/.test(m.name) ? 'תחנת מוניות' : 'תחנה') : m.name !== addr ? addr : '', city].filter(Boolean).join(', '), lat: m.lat, lon: m.lon, stop, kind, city, street, road: m.street || m.name, house: m.houseNumber, modes: m.modes, category: m.category, importance: m.importance, src: m.src };
+});
+const savable = p => p.src ? { name: p.name, sub: p.sub, src: p.src, approx: p.approx } : p;
+// Runs `then` with the place, first looking up a saved address that has no coordinates.
+async function use(p, then) {
+  if (!p) return; if (p.here || p.lat) return then(p); const at = cur(); toast('מאתרים את הכתובת…');
+  try { const hit = C.rankPlaces(C.placeHouse(toPlaces(await esri(p.name)), p.name), p.name)[0]; if (!hit) throw Error('none'); if (cur() === at) { $('#toast').hidden = true; then({ ...hit, name: p.name, sub: p.sub }); } }
+  catch { toast('לא הצלחנו לאתר את הכתובת. כדאי לבדוק את החיבור לאינטרנט.'); }
+}
 async function geocode(e) {
   const q = e.q.trim(), ctl = sctl = new AbortController(); // starting a newer search aborts this one
   const one = (text, more = {}) => { const u = new URLSearchParams({ text, language: 'he', ...more }); if (S.pos) { u.set('place', S.pos.map(x => x.toFixed(3)).join()); u.set('placeBias', '2'); } return getJSON(`${API}/v1/geocode?${u}`, 12000, ctl.signal); };
   const alt = C.altQuery(q), house = C.splitHouse(q);
-  const got = await Promise.allSettled([one(q), ...(alt ? [one(alt)] : []), ...(house ? [one(house.street, { type: 'ADDRESS' }), beerSheva(house, ctl.signal)] : [])]);
+  const got = await Promise.allSettled([one(q), ...(alt ? [one(alt)] : []), ...(house ? [one(house.street, { type: 'ADDRESS' }), beerSheva(house, ctl.signal), esri(q, ctl.signal)] : [])]);
   // Unknown house number: look at the houses beside it.
+  if (!house && !ctl.signal.aborted && q.includes(' ') && !C.covers(toPlaces(got.flatMap(g => g.value || [])), q)) got.push(...await Promise.allSettled([esri(q, ctl.signal)]));
   if (house && !ctl.signal.aborted && !got.some(g => g.value?.some(m => parseInt(m.houseNumber) === house.n))) got.push(...await Promise.allSettled([house.n - 2, house.n + 2].filter(k => k > 0).map(k => one(house.at(k), { type: 'ADDRESS' }))));
   if (ctl.signal.aborted || e !== cur()) return;
   if (got.every(g => g.status === 'rejected')) { e.state = 'fail'; return showFound(e); }
-  const seen = new Set(), all = got.flatMap(g => g.value || []).filter(m => m.lat > 29 && m.lat < 33.6 && m.lon > 34 && m.lon < 36).map(m => {
-    const areas = m.areas || [], city = (areas.find(a => a.default) || areas.find(a => a.adminLevel === 8) || areas.at(-1))?.name || '', addr = [m.street, m.houseNumber].filter(Boolean).join(' '), stop = m.type === 'STOP', kind = stop ? stopKind(m) : 'pin';
-    return { name: m.name || addr, sub: [stop ? (kind === 'rail' ? 'תחנת רכבת' : /מוניות/.test(m.name) ? 'תחנת מוניות' : 'תחנה') : m.name !== addr ? addr : '', city].filter(Boolean).join(', '), lat: m.lat, lon: m.lon, stop, kind, city, street: m.type === 'ADDRESS', road: m.street || m.name, house: m.houseNumber, modes: m.modes, category: m.category, importance: m.importance };
-  }).filter(p => { const k = p.name + p.sub; return !seen.has(k) && seen.add(k); });
-  e.found = C.rankPlaces(C.placeHouse(all, q), q, S.pos).slice(0, 12); e.state = 'done'; showFound(e);
+  // Written the other way round ("town street number") and not found: try the usual order.
+  let ask = q; if (house && !ctl.signal.aborted && !C.covers(toPlaces(got.flatMap(g => g.value || [])), q)) for (const f of C.flipHouse(q).slice(0, 3)) {
+    const r = await esri(f, ctl.signal).catch(() => []); if (ctl.signal.aborted) return; if (C.covers(toPlaces(r), f)) { got.push({ status: 'fulfilled', value: r }); ask = f; break; }
+  }
+  if (ctl.signal.aborted || e !== cur()) return;
+  const seen = new Set(), all = toPlaces(got.flatMap(g => g.value || [])).filter(p => { const k = p.name + p.sub; return !seen.has(k) && seen.add(k); });
+  e.found = C.rankPlaces(C.sameTown(C.placeHouse(all, ask), ask), ask, refPos()).slice(0, 12); e.near = !!house && e.found.length > 0 && !C.covers(e.found, ask); e.state = 'done'; showFound(e);
 }
 function pick(p) {
-  const { f, as } = cur(); p = p.here ? HERE : { name: p.name, sub: p.sub, lat: p.lat, lon: p.lon, stop: p.stop, approx: p.approx };
-  if (as) { store.set(as, p); toast('הכתובת נשמרה'); return back(); }
-  const key = f === 'from' ? 'recentFrom' : 'recent'; if (!p.here) store.set(key, [p, ...store.get(key, []).filter(x => x.name !== p.name || x.sub !== p.sub)].slice(0, 8));
+  const { f, as } = cur(); p = p.here ? HERE : { name: p.name, sub: p.sub, lat: p.lat, lon: p.lon, stop: p.stop, approx: p.approx, src: p.src };
+  if (as) { store.set(as, savable(p)); toast('הכתובת נשמרה'); return back(); }
+  const key = f === 'from' ? 'recentFrom' : 'recent'; if (!p.here) store.set(key, [savable(p), ...store.get(key, []).filter(x => x.name !== p.name || x.sub !== p.sub)].slice(0, 8));
   if (f === 'from' && S.to) { S.from = p; enter('results'); plan(); } else setDest(p);
 }
 function setDest(p) { S.to = p; S.from ||= HERE; store.set('intro', 1); enter('results'); watch(); plan(); }
@@ -466,7 +498,7 @@ function render() {
     const q = (k, t) => { const p = store.get(k); return `<button data-a="quick" data-k="${k}">${I(k)}<span><b>${t}</b><small class="two-l">${p ? esc(p.name) : 'הוספת כתובת'}</small></span></button>`; };
     const intro = !store.get('intro') && !store.get('recent', []).length;
     const tip = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone && !store.get('tip');
-    const t = trip(); html = (t ? `<button class="going" data-a="resume"><span class="badge">${I('loc')}</span><span><b>מסע פעיל</b><small class="two-l">אל ${esc(t.to.name)} · הגעה ${C.clock(C.T(t.it.legs.at(-1).endTime))}</small></span><b>חזרה למסע</b></button>` : '') + (intro ? `<div class="tip intro"><span><b>הדרך המהירה באוטובוס וברכבת</b><small>מחפשים יעד, בוחרים מסלול ומקבלים ליווי עד ההגעה: מתי לצאת, כמה הליכה יש, איפה מחליפים וכמה זמן נשאר.</small></span><button class="icon" data-a="intro" aria-label="סגירת ההסבר">${I('x')}</button></div>` : '') + (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + recents('favs', 5, 'favTo') + recents('recent', 3, 'recent') + (nearList.length ? `<h2>תחנות קרובות</h2>${nearList.map(stopRow).join('')}` : '') + '<p class="src">הזמנים מלוח הזמנים הרשמי. ביטולים ושינויים של הרגע האחרון לא תמיד מופיעים, ולכן בנסיעה חשובה כדאי לבדוק גם בשילוט בתחנה.<br>מקורות: <a href="https://transitous.org/sources/" target="_blank" rel="noopener">Transitous</a>, <a href="https://open-bus-map-search.hasadna.org.il/" target="_blank" rel="noopener">הסדנא לידע ציבורי</a>, <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></p>'; loadNear();
+    const t = trip(); html = (t ? `<button class="going" data-a="resume"><span class="badge">${I('loc')}</span><span><b>מסע פעיל</b><small class="two-l">אל ${esc(t.to.name)} · הגעה ${C.clock(C.T(t.it.legs.at(-1).endTime))}</small></span><b>חזרה למסע</b></button>` : '') + (intro ? `<div class="tip intro"><span><b>הדרך המהירה באוטובוס וברכבת</b><small>מחפשים יעד, בוחרים מסלול ומקבלים ליווי עד ההגעה: מתי לצאת, כמה הליכה יש, איפה מחליפים וכמה זמן נשאר.</small></span><button class="icon" data-a="intro" aria-label="סגירת ההסבר">${I('x')}</button></div>` : '') + (tip ? `<div class="tip"><span><b>הוספה למסך הבית</b><small>ב־Safari לוחצים על כפתור השיתוף ובוחרים ״הוסף למסך הבית״</small></span><button class="icon" data-a="tip" aria-label="סגירה">${I('x')}</button></div>` : '') + `<div class="quick">${q('home', 'בית')}${q('work', 'עבודה')}</div>` + recents('favs', 5, 'favTo') + recents('recent', 5, 'recent') + (nearList.length ? `<h2>תחנות קרובות</h2>${nearList.map(stopRow).join('')}` : '') + '<p class="src">הזמנים מלוח הזמנים הרשמי. ביטולים ושינויים של הרגע האחרון לא תמיד מופיעים, ולכן בנסיעה חשובה כדאי לבדוק גם בשילוט בתחנה.<br>מקורות: <a href="https://transitous.org/sources/" target="_blank" rel="noopener">Transitous</a>, <a href="https://www.esri.com" target="_blank" rel="noopener">Esri</a> (כתובות), <a href="https://open-bus-map-search.hasadna.org.il/" target="_blank" rel="noopener">הסדנא לידע ציבורי</a>, <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></p>'; loadNear();
   } else {
     paint(top, `<div class="trip"><button data-a="back" aria-label="חזרה">${I('back')}</button><div class="pts"><button data-a="editFrom"><i></i><span class="cut">${esc((S.from || HERE).name)}</span></button><button data-a="search"><i class="end"></i><b class="cut">${esc(S.to?.name)}</b></button></div><button data-a="swap" aria-label="החלפת כיוון">${I('swap')}</button></div>`);
     if (S.view === 'adjust') html = `<b>איפה זה בדיוק?</b><p class="wk">מזיזים את המפה עד שהסיכה נמצאת על ${esc(S[S.adj].name)}.</p><button class="go" data-a="adjusted">זה המקום</button>`;
@@ -503,8 +535,14 @@ function card(it, i) {
   <span class="wk">${I('walk')}הליכה ${walkText(it)}</span>
   ${f ? `<small>עולים ב${esc(name(f.from))} ב־${C.clock(C.dep(f))}</small>` : ''}
   ${it.legs.some(access) ? accessNote(it) : ''}
+  ${movedNote(it, now)}
   ${bad ? '' : tightNote(it)}
   <span class="head">${bad ? '<span class="live late">ההחלפה צפויה להתפספס</span>' : f ? status(f) : '<span class="live plan">הליכה בלבד</span>'}<small>${n > 1 ? (n === 2 ? 'החלפה אחת' : n - 1 + ' החלפות') : f ? 'ללא החלפות' : ''}</small></span></button>`;
+}
+// Says so when live data has moved the times away from the timetable.
+function movedNote(it, now) {
+  const a = C.retime(it, now), b = C.retime({ ...it, legs: it.legs.map(l => ({ ...l, live: null, delay: 0, realTime: false })) }, now), was = [Math.abs(a.leaveAt - b.leaveAt) >= 60e3 && `יציאה ${C.clock(b.leaveAt)}`, Math.abs(a.eta - b.eta) >= 60e3 && `הגעה ${C.clock(b.eta)}`].filter(Boolean);
+  return was.length ? `<span class="live">עודכן לפי מידע חי (במקור ${was.join(', ')})</span>` : '';
 }
 const tightNote = it => { const m = Math.floor(C.spare(it, Date.now()) / 60e3); return m < 2 ? `<span class="live late">החלפה צמודה: ${m < 1 ? 'פחות מדקה פנויה' : 'דקה אחת פנויה'}</span>` : ''; };
 // With a broken connection these are the planned times; the warning beside them says why they may not hold.
@@ -527,10 +565,10 @@ function missText(r) {
 const access = l => l.wheelchairAccessible === 'ACCESSIBLE';
 const accessNote = it => { const rides = it.legs.filter(C.isRide), ok = rides.filter(access); return !rides.length ? '' : `<span class="wk">${I('chair')}${ok.length === rides.length ? (ok.length > 1 ? 'כל הקווים נגישים' : 'הקו נגיש') : ok.length ? `נגיש: ${ok.map(l => 'קו ' + esc(label(l))).join(', ')}. על השאר אין מידע` : 'אין מידע על נגישות'}</span>`; };
 const extras = () => { const fav = store.get('favs', []).some(p => samePlace(p, S.to)); return `<div class="two extra"><button class="go ghost" data-a="share">${I('share')}שיתוף המסלול</button><button class="go ghost" data-a="fav" aria-pressed="${fav}">${I('star')}${fav ? 'הסרה מהמועדפים' : 'למועדפים'}</button></div>`; };
-const samePlace = (a, b) => a && b && Math.abs(a.lat - b.lat) < 1e-4 && Math.abs(a.lon - b.lon) < 1e-4;
+const samePlace = (a, b) => a && b && (!a.lat || !b.lat) ? a.name === b.name : a && b && Math.abs(a.lat - b.lat) < 1e-4 && Math.abs(a.lon - b.lon) < 1e-4;
 function detail() {
   const now = Date.now(), on = S.going === S.it, from = on ? S.idx : 0, r = on ? timing() : C.retime(S.it, now), rest = S.it.legs.slice(from);
-  return `${r.missed >= 0 ? `<div class="alert"><span>${missText(r)}</span></div>` : tightNote(S.it) ? `<div class="alert">${tightNote(S.it)}</div>` : ''}${strip(S.it)}${stats(r.eta - now, rest.reduce((s, l) => s + l.meters, 0), r.eta, walkMs(rest))}<button class="go" data-a="start">${on ? 'המשך הליווי' : 'יוצאים לדרך'}</button>${extras()}${liveNote([S.it])}${accessNote(S.it)}${timeline(r, from)}<p class="src">מחיר הנסיעה לא מופיע כאן, כי הוא לא זמין במקור הנתונים. מידע על נגישות מוצג רק כשהוא מדווח.</p>`;
+  return `${r.missed >= 0 ? `<div class="alert"><span>${missText(r)}</span></div>` : tightNote(S.it) ? `<div class="alert">${tightNote(S.it)}</div>` : ''}${strip(S.it)}${stats(r.eta - now, rest.reduce((s, l) => s + l.meters, 0), r.eta, walkMs(rest))}<button class="go" data-a="start">${on ? 'המשך הליווי' : 'יוצאים לדרך'}</button>${extras()}${movedNote(S.it, now)}${liveNote([S.it])}${accessNote(S.it)}${timeline(r, from)}<p class="src">מחיר הנסיעה לא מופיע כאן, כי הוא לא זמין במקור הנתונים. מידע על נגישות מוצג רק כשהוא מדווח.</p>`;
 }
 function renderNav() {
   if (S.view !== 'nav') return; const now = Date.now(), l = leg(), r = timing(), pos = livePos(), p = pos && C.progress(l, pos), sh = $('#sheet');
@@ -555,31 +593,37 @@ function renderNav() {
   const vl = C.isRide(l) ? l : next && C.isRide(next) ? next : null; mark('veh', null); if (vl && near(vl)) mark('veh', near(vl).pos, 'veh ' + C.kind(vl), I(C.kind(vl)) + `<bdi>${esc(label(vl))}</bdi>`);
 }
 
+async function copy(s) {
+  try { await Promise.race([navigator.clipboard.writeText(s), new Promise((_, no) => setTimeout(() => no(Error('slow')), 1200))]); return true; } catch {}
+  const a = document.createElement('textarea'); a.value = s; a.style.cssText = 'position:fixed;opacity:0'; document.body.append(a); a.select(); try { return document.execCommand('copy'); } catch { return false; } finally { a.remove(); }
+}
 // ---------- actions
-const goHome = () => { S.view = 'home'; S.going = null; wantKey = null; S.needPos = false; S.loading = false; fitted = null; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; S.when = { type: 'now' }; S.pool = []; planN++; mark('veh', null); drawRoute(); render(); };
+const goHome = () => { S.view = 'home'; S.going = null; wantKey = null; S.needPos = false; S.loading = false; fitted = null; S.it = null; S.to = null; S.from = null; S.list = []; S.mode = 'all'; S.when = { type: 'now' }; S.pool = []; planN++; mark('veh', null); drawRoute(); render(); homeMap(400); };
 const endNav = () => { native('keepOn', false); lock?.release?.(); lock = null; mark('veh', null); };
 const A = {
   tip: () => { store.set('tip', 1); render(); },
-  intro: () => { store.set('intro', 1); render(); }, back, here: () => pick(HERE), pickRecent: d => pick(store.get('recent', [])[d.i]), recentFrom: d => pick(store.get('recentFrom', [])[d.i]), research: () => { const e = cur(); e.state = 'load'; showFound(e); geocode(e); }, relive: () => { for (const l of (S.view === 'results' ? S.list : [S.it]).flatMap(i => i?.legs || [])) if (l.failed) { l.failed = false; l.checking = Date.now(); } render(); live(); },
+  intro: () => { store.set('intro', 1); render(); }, back, here: () => pick(HERE), pickRecent: d => use(store.get('recent', [])[d.i], pick), recentFrom: d => use(store.get('recentFrom', [])[d.i], pick), research: () => { const e = cur(); e.state = 'load'; showFound(e); geocode(e); }, relive: () => { for (const l of (S.view === 'results' ? S.list : [S.it]).flatMap(i => i?.legs || [])) if (l.failed) { l.failed = false; l.checking = Date.now(); } render(); live(); },
   forget: d => { store.set(d.k, store.get(d.k, []).filter((_, i) => i !== +d.i)); S.view === 'home' && cur().v === 'home' ? render() : showFound(); toast('נמחק מהרשימה'); },
   wipe: async d => { if (!await ask('לנקות את הרשימה?', `הפריטים ברשימת ״${TITLE[d.k]}״ יימחקו. הבית והעבודה יישארו.`, 'ניקוי הכול', 'ביטול')) return; store.set(d.k, []); cur().v === 'home' ? render() : showFound(); },
   adjust: d => { S.adj = d.k; const p = S[d.k]; enter('adjust'); render(); fitted = null; map.jumpTo({ center: [p.lon, p.lat], zoom: 17, padding: { top: 0, bottom: 0, left: 0, right: 0 } }); mark('aim', [p.lat, p.lon], 'aim', I('pin')); },
   adjusted: () => { const k = S.adj, c = map.getCenter(), old = S[k], key = k === 'to' ? 'recent' : 'recentFrom', p = { name: old.name, sub: 'מיקום שנבחר במפה', lat: c.lat, lon: c.lng };
     S[k] = p; store.set(key, store.get(key, []).map(x => x.name === old.name && x.sub === old.sub ? p : x)); for (const h of ['home', 'work']) { const x = store.get(h); if (x && x.name === old.name && x.sub === old.sub) store.set(h, p); } mark('aim', null); enter('results'); plan(); },
   search: () => openSearch('to'), editFrom: () => openSearch('from'), board: d => board(nearList[d.i]), toStop: () => { const s = boardStop; setDest({ name: s.name, sub: 'תחנה', lat: s.lat, lon: s.lon, stop: true }); }, pick: d => pick(cur().found[d.i]),
-  recent: d => setDest(store.get('recent', [])[d.i]), quick: d => { const p = store.get(d.k); p ? setDest(p) : openSearch('to', d.k); },
+  recent: d => use(store.get('recent', [])[d.i], setDest), quick: d => { const p = store.get(d.k); p ? use(p, setDest) : openSearch('to', d.k); },
   home: () => { leaveTo(0); sync(); }, retry: () => { S.denied = false; plan(); },
   swap: () => { const f = S.from || HERE, here = f.here && S.pos ? { name: 'המיקום שיצאתי ממנו', lat: S.pos[0], lon: S.pos[1] } : f; if (here.here) return toast('עוד לא נמצא המיקום שלך'); [S.from, S.to] = [S.to, here]; enter('results'); plan(); },
   more, mode: d => { if (S.mode !== d.k) { S.mode = d.k; plan(); } }, anyMode: () => { S.mode = 'all'; plan(); },
   sort: d => { S.sort = d.k; sortList(); render(); }, open: d => { S.it = S.list[d.i]; attach(); enter('detail'); document.documentElement.style.removeProperty('--mh'); render(); drawRoute(); fit(S.it.legs.flatMap(l => l.line)); live(); },
   start: async () => { const t = trip(); if (t && S.going !== S.it && !await ask('להתחיל מסע חדש?', `המסע הפעיל אל ${esc(t.to.name)} יסתיים.`, 'מסע חדש', 'ביטול')) return; start(); },
-  resume, favTo: d => setDest(store.get('favs', [])[d.i]), pickFav: d => pick(store.get('favs', [])[d.i]),
-  fav: () => { const l = store.get('favs', []), had = l.some(p => samePlace(p, S.to)); store.set('favs', had ? l.filter(p => !samePlace(p, S.to)) : [{ name: S.to.name, sub: S.to.sub, lat: S.to.lat, lon: S.to.lon }, ...l].slice(0, 20)); toast(had ? 'היעד הוסר מהמועדפים' : 'היעד נוסף למועדפים'); render(); },
+  resume, favTo: d => use(store.get('favs', [])[d.i], setDest), pickFav: d => use(store.get('favs', [])[d.i], pick),
+  fav: () => { const l = store.get('favs', []), had = l.some(p => samePlace(p, S.to)); store.set('favs', had ? l.filter(p => !samePlace(p, S.to)) : [savable({ name: S.to.name, sub: S.to.sub, lat: S.to.lat, lon: S.to.lon, src: S.to.src }), ...l].slice(0, 20)); toast(had ? 'היעד הוסר מהמועדפים' : 'היעד נוסף למועדפים'); render(); },
   share: async () => {
     const r = S.view === 'nav' ? timing() : C.retime(S.it, Date.now()), url = location.origin + location.pathname + hashOf('detail'), lines = S.it.legs.filter(C.isRide).map(l => C.kind(l) === 'rail' ? 'רכבת' : 'קו ' + label(l)).join(', ');
     const text = `${S.view === 'nav' ? 'בדרך' : 'מסלול'} אל ${S.to.name}, הגעה ${C.clock(r.eta)}${lines ? ` (${lines})` : ''}`;
-    try { if (navigator.share) return await navigator.share({ title: 'דרך', text, url }); await navigator.clipboard.writeText(text + '\n' + url); toast('הקישור הועתק'); }
-    catch (e) { if (e.name !== 'AbortError') { const box = $('#ask'); ask('קישור למסלול', `<input readonly aria-label="קישור" value="${esc(url)}">`, 'סגירה', 'ביטול'); box.querySelector('input').select(); } }
+    // Phones open their own share sheet; elsewhere, or if it does not open, the link is copied. Either way something is seen.
+    if (navigator.share && matchMedia('(pointer:coarse)').matches) { try { return await navigator.share({ title: 'דרך', text, url }); } catch (e) { if (e.name === 'AbortError') return; } }
+    if (await copy(text + '\n' + url)) return toast('הקישור הועתק');
+    ask('קישור למסלול', `<input readonly aria-label="קישור" value="${esc(url)}">`, 'סגירה', 'ביטול'); $('#ask input').select();
   },
   step, stop: async () => { if (await ask('לסיים את הליווי?', 'ההתראות והעדכונים על הנסיעה ייפסקו.', 'סיום', 'המשך נסיעה') && S.view === 'nav') { drop(); back(); store.set('trip', null); } }, switch: () => { S.it = S.better; S.from = HERE; drawRoute(); start(); }, replan: () => { endNav(); drop(); S.from = HERE; enter('results'); plan(); }
 };
